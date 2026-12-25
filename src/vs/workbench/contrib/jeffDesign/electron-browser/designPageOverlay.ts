@@ -24,6 +24,7 @@ import {
 	EMPTY_DESIGN_OVERLAY_STATE,
 	IDesignGuide,
 	IDesignOverlayCover,
+	IDesignOverlayPageApi,
 	IDesignOverlayRect,
 	IDesignOverlayScriptConfig,
 	IDesignOverlayState,
@@ -71,10 +72,10 @@ interface IPendingZoomInput {
 }
 
 /**
- * Speed of the pinch that zooms the page, in px per second: fast enough to finish in a frame or two.
- * A pinch rather than a page zoom, so the layout of the page does not change.
+ * Speed of the pinch that zooms the page, in px per second: fast enough to be a single step whatever
+ * the factor. A pinch rather than a page zoom, so the layout of the page does not change.
  */
-const zoomPinchSpeed = 100_000;
+const zoomPinchSpeed = 1_000_000;
 
 /**
  * The design overlay of one integrated browser page: ruler guides, the Measure tool and the
@@ -93,6 +94,8 @@ export class DesignPageOverlay extends Disposable {
 	private readonly _sessionStore = this._register(new DisposableStore());
 	private _pushQueued = false;
 	private _pushing = false;
+	/** The page may have a new document, which does not have the binding yet. */
+	private _bindingMissing = false;
 	private _reconnectAttempts = 0;
 	private readonly _reconnect = this._register(new RunOnceScheduler(() => this._schedulePush(), 750));
 
@@ -164,6 +167,11 @@ export class DesignPageOverlay extends Disposable {
 			this._zoomReset = this._resetZoom();
 		}
 		this._update({ zoom });
+	}
+
+	/** Screen px per CSS px of the page; see {@link IDesignOverlayState.inputScale}. */
+	setInputScale(inputScale: number): void {
+		this._update({ inputScale });
 	}
 
 	/** Asks the page to report its scroll position and size until the returned disposable is disposed. */
@@ -261,6 +269,11 @@ export class DesignPageOverlay extends Disposable {
 		if (!this._session || this._session.closed) {
 			await this._connect();
 		}
+		if (this._bindingMissing) {
+			this._bindingMissing = false;
+			// Does nothing when the document already has it.
+			await this._session?.send('Runtime.addBinding', { name: DESIGN_OVERLAY_BINDING });
+		}
 		if (await this._call('setState', [this._state])) {
 			this._reconnectAttempts = 0;
 			return;
@@ -288,10 +301,16 @@ export class DesignPageOverlay extends Disposable {
 					}
 					break;
 				}
+				case 'Page.frameNavigated':
+					if ((event.params as { frame?: { parentId?: string } }).frame?.parentId) {
+						break; // An iframe: the overlay only runs in the page itself.
+					}
+				// falls through
 				case 'Page.domContentEventFired':
 				case 'Page.loadEventFired':
-					// A new document: its overlay normally asks for the state itself ('ready'), but make
-					// sure it gets it even if that notification was sent before the binding existed.
+					// A new document: it needs the binding, and its overlay the state. Its overlay may
+					// have been installed before the binding existed, and could not ask for it.
+					this._bindingMissing = true;
 					this._schedulePush();
 					break;
 			}
@@ -308,9 +327,9 @@ export class DesignPageOverlay extends Disposable {
 		}));
 		try {
 			await session.send('Page.enable');
-			// Without the Runtime domain, the binding is only added to the current document: pages
-			// loaded later (reload, navigation) could no longer report anything.
-			await session.send('Runtime.enable');
+			// Never enable the Runtime domain: the page would then pay for a report of every message it
+			// logs, with a preview of every logged object, as it does with DevTools open. Without it, the
+			// binding is only added to the current document: `_pushState` adds it to the next ones.
 			await session.send('Runtime.addBinding', { name: DESIGN_OVERLAY_BINDING });
 			// Documents loaded later (navigation, reload) get the overlay before their own scripts run.
 			await session.send('Page.addScriptToEvaluateOnNewDocument', { source: getOverlaySource() });
@@ -424,6 +443,7 @@ export class DesignPageOverlay extends Disposable {
 			const response = await session.send<IEvaluateResponse>('Runtime.evaluate', { expression: 'globalThis.visualViewport ? globalThis.visualViewport.scale : 1', returnByValue: true });
 			const scale = response.result?.value;
 			if (typeof scale === 'number' && scale > 1.001) {
+				await this._call('setPinching', [1 / scale]);
 				await this._pinch(session, 0, 0, 1 / scale);
 			}
 		} catch (error) {
@@ -431,14 +451,16 @@ export class DesignPageOverlay extends Disposable {
 		}
 	}
 
-	/** Pinches the page at (`x`, `y`), in CSS px of its visible part, as a touchpad would. */
+	/**
+	 * Pinches the page at (`x`, `y`), in CSS px of its visible part, as a touchpad would. The page
+	 * must expect it; see {@link IDesignOverlayPageApi.setPinching}.
+	 */
 	private async _pinch(session: DesignCdpSession, x: number, y: number, factor: number): Promise<void> {
-		// A touchpad pinch sends the page a Ctrl+wheel event, which the overlay must let through.
-		await this._call('setPinching', [true]);
 		try {
 			await session.send('Input.synthesizePinchGesture', { x, y, scaleFactor: factor, relativeSpeed: zoomPinchSpeed, gestureSourceType: 'mouse' });
 		} finally {
-			await this._call('setPinching', [false]);
+			// The page now sends what the user zoomed by in the meantime.
+			await this._call('setPinching', [undefined]);
 		}
 	}
 
@@ -463,13 +485,15 @@ export class DesignPageOverlay extends Disposable {
 				const pan = this._pendingPan;
 				this._pendingZoom = this._pendingPan = undefined;
 				try {
-					if (zoom && Math.abs(zoom.factor - 1) > 0.001) {
+					if (zoom) {
 						await this._pinch(session, zoom.x, zoom.y, zoom.factor);
 					}
 					if (pan) {
 						// Over the layer the page shows while moving around, so the page itself scrolls,
 						// never an element under the pointer.
-						await session.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: pan.x, y: pan.y, deltaX: -pan.dx, deltaY: -pan.dy });
+						// Deltas are in CSS px of the page, moves in screen px.
+						const scale = this._state.inputScale;
+						await session.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: pan.x, y: pan.y, deltaX: -pan.dx / scale, deltaY: -pan.dy / scale });
 					}
 				} catch (error) {
 					this._logService.debug('[JeffDesign] zooming the page failed', error);

@@ -3,6 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import { getZoomFactor } from '../../../../../base/browser/browser.js';
 import { $, addDisposableListener, EventType, getWindow } from '../../../../../base/browser/dom.js';
 import { ActionBar } from '../../../../../base/browser/ui/actionbar/actionbar.js';
 import { IHoverDelegate } from '../../../../../base/browser/ui/hover/hoverDelegate.js';
@@ -27,6 +28,7 @@ import { IInstantiationService, ServicesAccessor } from '../../../../../platform
 import { IQuickInputService, IQuickPickItem } from '../../../../../platform/quickinput/common/quickInput.js';
 import { defaultInputBoxStyles, defaultSelectBoxStyles } from '../../../../../platform/theme/browser/defaultStyles.js';
 import { IEditorService } from '../../../../services/editor/common/editorService.js';
+import { computeEmulatedPageLayout, computeResizeStep } from '../../common/browserEmulationLayout.js';
 import { IBrowserViewModel } from '../../common/browserView.js';
 import { BrowserEditor, BrowserEditorContribution, BrowserWidgetLocation, IBrowserEditorWidget, IContainerLayout, IContainerLayoutOverride, BROWSER_EDITOR_ACTIVE, BrowserActionCategory, BrowserActionGroup } from '../browserEditor.js';
 
@@ -343,6 +345,8 @@ export class BrowserEditorEmulationSupport extends BrowserEditorContribution {
 	private _scale: number | undefined;
 	/** Scale Auto-fit would produce for the current device + pane. Drives the toolbar's "Auto (X%)" label. */
 	private _autoFitScale = 1;
+	/** JeffCode: screen px per page px, as last laid out. */
+	private _screenScale = 1;
 
 	private readonly _onDidChangeScale = this._register(new Emitter<number | undefined>());
 	private readonly _onDidChangeAutoFitScale = this._register(new Emitter<number>());
@@ -409,6 +413,7 @@ export class BrowserEditorEmulationSupport extends BrowserEditorContribution {
 
 	override beforeContainerLayout(): IContainerLayoutOverride | undefined {
 		if (!this.editor.model?.device) {
+			this._screenScale = 1;
 			return undefined;
 		}
 		return {
@@ -420,19 +425,15 @@ export class BrowserEditorEmulationSupport extends BrowserEditorContribution {
 	}
 
 	private _computeLayout(paneWidth: number, paneHeight: number): IContainerLayout {
-		const device = this.editor.model?.device;
-		const width = device?.width;
-		const height = device?.height;
-		const fitScale = paneWidth > 0 && paneHeight > 0
-			? Math.min(width ? paneWidth / width : 1, height ? paneHeight / height : 1, 1)
-			: 1;
+		// JeffCode: scales are in screen px, so 100% is the size the page has without emulation even
+		// when the interface is zoomed.
+		const { fitScale, screenScale, layoutScale, width: layoutWidth, height: layoutHeight } = computeEmulatedPageLayout(
+			this.editor.model?.device ?? {}, { width: paneWidth, height: paneHeight }, getZoomFactor(this.editor.window), this._scale);
+		this._screenScale = screenScale;
 		if (this._autoFitScale !== fitScale) {
 			this._autoFitScale = fitScale;
 			this._onDidChangeAutoFitScale.fire(fitScale);
 		}
-		const scale = this._scale ?? fitScale;
-		const layoutWidth = width ? Math.min(width * scale, paneWidth) : paneWidth;
-		const layoutHeight = height ? Math.min(height * scale, paneHeight) : paneHeight;
 		return {
 			width: layoutWidth,
 			height: layoutHeight,
@@ -440,7 +441,7 @@ export class BrowserEditorEmulationSupport extends BrowserEditorContribution {
 			// is already accounted for via padding).
 			left: Math.max(0, (paneWidth - layoutWidth) / 2),
 			top: Math.max(0, (paneHeight - layoutHeight) / 2),
-			emulation: { scale },
+			emulation: { scale: layoutScale },
 		};
 	}
 
@@ -479,6 +480,8 @@ export class BrowserEditorEmulationSupport extends BrowserEditorContribution {
 
 	/** Current renderer-side scale; undefined = auto-fit. */
 	get scale(): number | undefined { return this._scale; }
+	/** JeffCode: screen px per page px the page is shown with; 1 without emulation. */
+	get screenScale(): number { return this._screenScale; }
 	/** Convenience accessor for the toolbar — proxies the editor's model. */
 	get model(): IBrowserViewModel | undefined { return this.editor.model; }
 
@@ -523,6 +526,27 @@ export class BrowserEditorEmulationSupport extends BrowserEditorContribution {
 			return;
 		}
 		void model.setDevice(preset.device ?? {});
+	}
+
+	/**
+	 * JeffCode: shows the page at an exact size in CSS px, whole or shrunk to fit in the pane.
+	 * Without a size, the page fills the pane again.
+	 */
+	async setPageSize(size: { readonly width: number; readonly height: number | undefined } | undefined): Promise<void> {
+		const model = this.editor.model;
+		if (!model) {
+			return;
+		}
+		if (!size) {
+			await model.setDevice(undefined);
+			return;
+		}
+		if (model.zoomFactor !== 1) {
+			// A zoomed page sees a smaller viewport than the size asked for.
+			await model.resetZoom();
+		}
+		this.setScale(undefined);
+		await model.setDevice({ width: size.width, height: size.height });
 	}
 
 	/** Reset all device + scale overrides to defaults while keeping emulation engaged. */
@@ -607,7 +631,8 @@ export class BrowserEditorEmulationSupport extends BrowserEditorContribution {
 	/**
 	 * Create east + south resize sashes (with an auto-managed south-east corner)
 	 * that drag the container to set explicit device dimensions. The container is
-	 * centered in the wrapper, so a pointer delta of N px equals 2*N px of growth.
+	 * centered in the wrapper, so a pointer delta of N px equals 2*N px of growth,
+	 * except for slow moves: see {@link computeResizeStep}.
 	 */
 	private _createResizeSashes(container: HTMLElement): void {
 		const SASH_OFFSET = 6;
@@ -627,16 +652,19 @@ export class BrowserEditorEmulationSupport extends BrowserEditorContribution {
 		this._southSash = southSash;
 		this._updateSashState();
 
+		// JeffCode: sizes in page px, accumulated move by move so that every size can be reached.
 		type DragState = {
-			readonly startContainerW: number;
-			readonly startContainerH: number;
-			readonly scale: number;
-			readonly paneW: number;
-			readonly paneH: number;
+			x: number;
+			y: number;
+			width: number;
+			height: number;
+			readonly maxWidth: number;
+			readonly maxHeight: number;
+			readonly ratio: number;
 		};
 		let drag: DragState | undefined;
 
-		const onStart = () => {
+		const onStart = (evt: ISashEvent) => {
 			const model = this.editor.model;
 			if (!model || !model.device) {
 				return;
@@ -645,17 +673,17 @@ export class BrowserEditorEmulationSupport extends BrowserEditorContribution {
 			container.classList.add('browser-container--dragging');
 			const pane = this.editor.paneSize;
 			const containerRect = container.getBoundingClientRect();
-			// Mirror computeContainerLayout's fit-scale math to derive starting scale.
-			const fitScale = pane.width > 0 && pane.height > 0
-				? Math.min(device.width ? pane.width / device.width : 1, device.height ? pane.height / device.height : 1, 1)
-				: 1;
-			const startScale = this._scale ?? fitScale;
+			const scale = Math.max(0.01, computeEmulatedPageLayout(device, pane, getZoomFactor(this.editor.window), this._scale).layoutScale);
+			const width = device.width ?? Math.round(containerRect.width / scale);
+			const height = device.height ?? Math.round(containerRect.height / scale);
 			drag = {
-				startContainerW: containerRect.width,
-				startContainerH: containerRect.height,
-				scale: Math.max(0.01, startScale),
-				paneW: pane.width,
-				paneH: pane.height,
+				x: evt.startX,
+				y: evt.startY,
+				width,
+				height,
+				maxWidth: Math.max(width, Math.floor(pane.width / scale)),
+				maxHeight: Math.max(height, Math.floor(pane.height / scale)),
+				ratio: 2 / scale,
 			};
 		};
 
@@ -665,11 +693,13 @@ export class BrowserEditorEmulationSupport extends BrowserEditorContribution {
 			}
 			const device = this.editor.model?.device ?? {};
 			if (axis === 'x') {
-				const w = Math.max(50, Math.min(drag.paneW, drag.startContainerW + (evt.currentX - evt.startX) * 2));
-				void this.editor.model?.setDevice({ ...device, width: Math.max(50, Math.round(w / drag.scale)) });
+				drag.width = Math.max(50, Math.min(drag.maxWidth, drag.width + computeResizeStep(evt.currentX - drag.x, drag.ratio)));
+				drag.x = evt.currentX;
+				void this.editor.model?.setDevice({ ...device, width: Math.round(drag.width) });
 			} else {
-				const h = Math.max(50, Math.min(drag.paneH, drag.startContainerH + (evt.currentY - evt.startY) * 2));
-				void this.editor.model?.setDevice({ ...device, height: Math.max(50, Math.round(h / drag.scale)) });
+				drag.height = Math.max(50, Math.min(drag.maxHeight, drag.height + computeResizeStep(evt.currentY - drag.y, drag.ratio)));
+				drag.y = evt.currentY;
+				void this.editor.model?.setDevice({ ...device, height: Math.round(drag.height) });
 			}
 		};
 

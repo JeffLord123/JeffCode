@@ -11,13 +11,16 @@ import { Action2, MenuId, MenuRegistry, registerAction2 } from '../../../../plat
 import { ContextKeyExpr, IContextKey, IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
 import { IInstantiationService, ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
 import { KeybindingWeight } from '../../../../platform/keybinding/common/keybindingsRegistry.js';
+import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
 import { IEditorService } from '../../../services/editor/common/editorService.js';
 import { IBrowserViewModel } from '../../browserView/common/browserView.js';
 import { BROWSER_EDITOR_ACTIVE, BrowserActionCategory, BrowserEditor, BrowserEditorContribution, IContainerLayoutOverride } from '../../browserView/electron-browser/browserEditor.js';
+import { BrowserEditorEmulationSupport } from '../../browserView/electron-browser/features/browserEditorEmulationFeatures.js';
 import { ALL_MEASURE_CATEGORIES, DesignMeasureCategory } from '../common/designOverlay.js';
+import { DESIGN_PAGE_SIZES, designPageSizeKey, IDesignPageSize, parseDesignPageSize } from '../common/designPageSize.js';
 import { DesignPageOverlay, IDesignOverlayService } from './designPageOverlay.js';
 import { DESIGN_RULER_SIZE, DesignRulers } from './designRulers.js';
-import { CONTEXT_DESIGN_MEASURE, CONTEXT_DESIGN_MEASURE_CATEGORIES, CONTEXT_DESIGN_RULERS, CONTEXT_DESIGN_ZOOM, DESIGN_PAGE_PRECONDITION, DESIGN_TOOLBAR_GROUP, DesignToolbarOrder, JeffDesignMeasureMenu } from './designToolbar.js';
+import { CONTEXT_DESIGN_MEASURE, CONTEXT_DESIGN_MEASURE_CATEGORIES, CONTEXT_DESIGN_PAGE_SIZE, CONTEXT_DESIGN_RULERS, CONTEXT_DESIGN_ZOOM, DESIGN_PAGE_PRECONDITION, DESIGN_TOOLBAR_GROUP, DesignToolbarOrder, JeffDesignMeasureMenu, JeffDesignRulersMenu } from './designToolbar.js';
 
 /**
  * The rulers and the Measure tool of one integrated browser editor. What is drawn over the page
@@ -29,6 +32,7 @@ export class BrowserEditorOverlayContribution extends BrowserEditorContribution 
 	private readonly _rulersKey: IContextKey<boolean>;
 	private readonly _measureKey: IContextKey<boolean>;
 	private readonly _zoomKey: IContextKey<boolean>;
+	private readonly _pageSizeKey: IContextKey<string>;
 	private readonly _rulers: DesignRulers;
 	private _overlay: DesignPageOverlay | undefined;
 	private _container: HTMLElement | undefined;
@@ -45,6 +49,7 @@ export class BrowserEditorOverlayContribution extends BrowserEditorContribution 
 		this._rulersKey = CONTEXT_DESIGN_RULERS.bindTo(contextKeyService);
 		this._measureKey = CONTEXT_DESIGN_MEASURE.bindTo(contextKeyService);
 		this._zoomKey = CONTEXT_DESIGN_ZOOM.bindTo(contextKeyService);
+		this._pageSizeKey = CONTEXT_DESIGN_PAGE_SIZE.bindTo(contextKeyService);
 		this._rulers = this._register(instantiationService.createInstance(DesignRulers));
 	}
 
@@ -57,6 +62,8 @@ export class BrowserEditorOverlayContribution extends BrowserEditorContribution 
 	protected override onModelAttached(model: IBrowserViewModel, store: DisposableStore): void {
 		const overlay = this._overlay = this._overlayService.getOverlay(model);
 		this._rulers.setOverlay(overlay);
+		this._pageSizeKey.set(designPageSizeKey(model.device));
+		store.add(model.onDidChangeDevice(device => this._pageSizeKey.set(designPageSizeKey(device))));
 		store.add(overlay.onDidChangeState(() => this._update()));
 		store.add(overlay.onWillDispose(() => {
 			if (this._overlay === overlay) {
@@ -67,6 +74,7 @@ export class BrowserEditorOverlayContribution extends BrowserEditorContribution 
 	}
 
 	override onModelDetached(): void {
+		this._pageSizeKey.reset();
 		this._setOverlay(undefined);
 	}
 
@@ -75,7 +83,21 @@ export class BrowserEditorOverlayContribution extends BrowserEditorContribution 
 	}
 
 	override afterContainerLayout(): void {
+		this._overlay?.setInputScale(this._emulation?.screenScale ?? 1);
 		this._layoutRulers();
+	}
+
+	private get _emulation(): BrowserEditorEmulationSupport | undefined {
+		return this.editor.getContribution(BrowserEditorEmulationSupport);
+	}
+
+	get pageSize(): string {
+		return this._pageSizeKey.get() ?? '';
+	}
+
+	/** Shows the page at an exact size; `undefined` makes it fill the browser again. */
+	async setPageSize(size: IDesignPageSize | undefined): Promise<void> {
+		await this._emulation?.setPageSize(size);
 	}
 
 	toggleRulers(): void {
@@ -157,16 +179,102 @@ class ToggleRulersAction extends Action2 {
 			f1: true,
 			precondition: DESIGN_PAGE_PRECONDITION,
 			toggled: ContextKeyExpr.equals(CONTEXT_DESIGN_RULERS.key, true),
+			// The first item of the dropdown is the main part of the split button.
 			menu: {
-				id: MenuId.BrowserActionsToolbar,
-				group: DESIGN_TOOLBAR_GROUP,
-				order: DesignToolbarOrder.Rulers,
+				id: JeffDesignRulersMenu,
+				group: '0_rulers',
+				order: 0,
 			},
 		});
 	}
 
 	run(accessor: ServicesAccessor, browserEditor?: unknown): void {
 		getOverlayContribution(accessor, browserEditor)?.toggleRulers();
+	}
+}
+
+/** One entry per usual page size in the dropdown of the Rulers button. */
+function registerPageSizeAction(size: { readonly width: number; readonly height: number }, order: number): void {
+	const key = designPageSizeKey(size);
+	const id = `jeffcode.design.pageSize.${key}`;
+	const toggled = ContextKeyExpr.equals(CONTEXT_DESIGN_PAGE_SIZE.key, key);
+	registerAction2(class extends Action2 {
+		constructor() {
+			super({
+				id,
+				title: localize2('jeffDesign.pageSizePreset', "Page Size {0} × {1}", size.width, size.height),
+				category: BrowserActionCategory,
+				f1: true,
+				precondition: DESIGN_PAGE_PRECONDITION,
+				toggled,
+			});
+		}
+
+		async run(accessor: ServicesAccessor, browserEditor?: unknown): Promise<void> {
+			await getOverlayContribution(accessor, browserEditor)?.setPageSize(size);
+		}
+	});
+	// In the dropdown, the size alone is enough.
+	MenuRegistry.appendMenuItem(JeffDesignRulersMenu, {
+		command: { id, title: localize('jeffDesign.pageSizePresetShort', "{0} × {1}", size.width, size.height), precondition: DESIGN_PAGE_PRECONDITION, toggled },
+		group: '1_sizes',
+		order,
+	});
+}
+
+class CustomPageSizeAction extends Action2 {
+	static readonly ID = 'jeffcode.design.pageSize.custom';
+
+	constructor() {
+		super({
+			id: CustomPageSizeAction.ID,
+			title: localize2('jeffDesign.pageSizeCustom', "Custom Page Size..."),
+			category: BrowserActionCategory,
+			f1: true,
+			precondition: DESIGN_PAGE_PRECONDITION,
+			menu: {
+				id: JeffDesignRulersMenu,
+				group: '2_custom',
+				order: 0,
+			},
+		});
+	}
+
+	async run(accessor: ServicesAccessor, browserEditor?: unknown): Promise<void> {
+		const contribution = getOverlayContribution(accessor, browserEditor);
+		const text = await accessor.get(IQuickInputService).input({
+			prompt: localize('jeffDesign.pageSizePrompt', "Size of the page in pixels, such as 1368x768. Give only a width to keep the full height."),
+			value: contribution?.pageSize.replace(/x?auto$/, ''),
+			validateInput: async value => parseDesignPageSize(value) ? undefined : localize('jeffDesign.pageSizeInvalid', "Enter a width and a height between 50 and 9999, such as 1368x768."),
+		});
+		const size = text === undefined ? undefined : parseDesignPageSize(text);
+		if (size) {
+			await contribution?.setPageSize(size);
+		}
+	}
+}
+
+class FillBrowserAction extends Action2 {
+	static readonly ID = 'jeffcode.design.pageSize.fill';
+
+	constructor() {
+		super({
+			id: FillBrowserAction.ID,
+			title: localize2('jeffDesign.pageSizeFill', "Fill the Browser"),
+			category: BrowserActionCategory,
+			f1: true,
+			precondition: DESIGN_PAGE_PRECONDITION,
+			toggled: ContextKeyExpr.equals(CONTEXT_DESIGN_PAGE_SIZE.key, ''),
+			menu: {
+				id: JeffDesignRulersMenu,
+				group: '2_custom',
+				order: 1,
+			},
+		});
+	}
+
+	async run(accessor: ServicesAccessor, browserEditor?: unknown): Promise<void> {
+		await getOverlayContribution(accessor, browserEditor)?.setPageSize(undefined);
 	}
 }
 
@@ -316,11 +424,24 @@ class ToggleZoomAction extends Action2 {
 }
 
 registerAction2(ToggleRulersAction);
+DESIGN_PAGE_SIZES.forEach((size, index) => registerPageSizeAction(size, index));
+registerAction2(CustomPageSizeAction);
+registerAction2(FillBrowserAction);
 registerAction2(ToggleZoomAction);
 registerAction2(ToggleMeasureAction);
 registerAction2(ExitMeasureAction);
 ALL_MEASURE_CATEGORIES.forEach((category, index) => registerMeasureCategoryAction(category, index));
 registerAction2(ClearMeasurementsAction);
+
+// The Rulers button: its main part shows the rulers, its arrow opens the choice of page sizes.
+MenuRegistry.appendMenuItem(MenuId.BrowserActionsToolbar, {
+	submenu: JeffDesignRulersMenu,
+	title: localize2('jeffDesign.rulersMenu', "Rulers and Page Size"),
+	icon: Codicon.symbolRuler,
+	group: DESIGN_TOOLBAR_GROUP,
+	order: DesignToolbarOrder.Rulers,
+	isSplitButton: true,
+});
 
 // The Measure button: its main part toggles the tool, its arrow opens the choice of measurements.
 MenuRegistry.appendMenuItem(MenuId.BrowserActionsToolbar, {

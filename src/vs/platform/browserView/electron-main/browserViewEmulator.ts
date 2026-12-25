@@ -51,7 +51,8 @@ export class BrowserViewEmulator extends Disposable {
 	}
 
 	get emulatedScaleFactor(): number {
-		if (!this._lastLayout) {
+		// JeffCode: the last layout is the one of the last emulated device, it means nothing without one.
+		if (!this._lastLayout || !this._device) {
 			return 1;
 		}
 		return this._lastLayout.scale * this._lastLayout.hostZoom;

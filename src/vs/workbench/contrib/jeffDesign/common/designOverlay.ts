@@ -20,7 +20,7 @@ export const DESIGN_OVERLAY_BINDING = '__jeffcodeDesignOverlayNotify';
 export const DESIGN_OVERLAY_GLOBAL_KEY = 'jeffcode.designOverlay';
 
 /** Bumped when the page API changes, so a page still holding an older overlay gets the new one. */
-export const DESIGN_OVERLAY_VERSION = 2;
+export const DESIGN_OVERLAY_VERSION = 3;
 
 /** Configuration passed to the overlay script when it is installed in a page. */
 export interface IDesignOverlayScriptConfig {
@@ -77,6 +77,11 @@ export interface IDesignOverlayState {
 	 * workbench zooms the page as a pinch would, so its layout never changes.
 	 */
 	readonly zoom: boolean;
+	/**
+	 * Screen px per CSS px of the page, its own zoom aside: other than 1 when the page has a fixed
+	 * size and is shrunk to fit. The browser divides the wheel deltas it gives the page by it.
+	 */
+	readonly inputScale: number;
 }
 
 export const EMPTY_DESIGN_OVERLAY_STATE: IDesignOverlayState = {
@@ -87,6 +92,7 @@ export const EMPTY_DESIGN_OVERLAY_STATE: IDesignOverlayState = {
 	cover: undefined,
 	reportViewport: false,
 	zoom: false,
+	inputScale: 1,
 };
 
 /** Scroll position and size of the page, in CSS px of the page. */
@@ -131,7 +137,8 @@ export type DesignOverlayNotification =
 	| { readonly type: 'focus'; readonly rect: IDesignOverlayRect | undefined }
 	/**
 	 * Zoom and Pan: zoom by `factor` keeping the point (`x`, `y`) in place. The point is in CSS px
-	 * of the visible part of the page (relative to the visual viewport).
+	 * of the visible part of the page (relative to the visual viewport). The next one only comes
+	 * after {@link IDesignOverlayPageApi.setPinching} told the page that this one is done.
 	 */
 	| { readonly type: 'zoom'; readonly x: number; readonly y: number; readonly factor: number }
 	/** Zoom and Pan: move the page by (`dx`, `dy`) screen px; (`x`, `y`) is the pointer, as for `zoom`. */
@@ -164,10 +171,12 @@ export interface IDesignOverlayPageApi {
 	/** Removes the measurements the user placed with the Measure tool. */
 	clearMeasurements(): void;
 	/**
-	 * Zoom and Pan: the workbench is pinching the page. A pinch sends the page a Ctrl+wheel event,
-	 * which the overlay must then let through instead of turning it into another zoom.
+	 * Zoom and Pan: the workbench is about to pinch the page by `factor`, or is done when `undefined`.
+	 * A pinch sends the page a Ctrl+wheel event, which the overlay must let through instead of
+	 * turning it into another zoom. After a `zoom` notification, the overlay already expects the
+	 * pinch: it keeps what the user zooms by in the meantime, and sends it once told it is done.
 	 */
-	setPinching(pinching: boolean): void;
+	setPinching(factor: number | undefined): void;
 	/** Scrolls the window; the resulting `viewport` notification has `programmatic: true`. */
 	scrollTo(x: number, y: number): void;
 	getViewport(): IDesignOverlayViewport;

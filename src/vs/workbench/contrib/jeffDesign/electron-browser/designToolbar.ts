@@ -26,6 +26,9 @@ export const DesignToolbarOrder = {
 	Mirror: 6,
 } as const;
 
+/** Dropdown of the Rulers split button. */
+export const JeffDesignRulersMenu = new MenuId('JeffDesignRulersMenu');
+
 /** Dropdown of the Measure split button. */
 export const JeffDesignMeasureMenu = new MenuId('JeffDesignMeasureMenu');
 
@@ -37,6 +40,9 @@ export const DESIGN_PAGE_PRECONDITION = ContextKeyExpr.and(BROWSER_EDITOR_ACTIVE
 
 /** Bound per browser editor. */
 export const CONTEXT_DESIGN_RULERS = new RawContextKey<boolean>('jeffDesignRulers', false, localize('jeffDesign.rulersVisible', "Whether the rulers are shown in the current browser view"));
+
+/** Bound per browser editor: the fixed size of the page, see `designPageSizeKey`. */
+export const CONTEXT_DESIGN_PAGE_SIZE = new RawContextKey<string>('jeffDesignPageSize', '', localize('jeffDesign.pageSize', "The fixed size of the page in the current browser view, such as 1368x768"));
 
 /** Bound per browser editor. */
 export const CONTEXT_DESIGN_MEASURE = new RawContextKey<boolean>('jeffDesignMeasure', false, localize('jeffDesign.measureActive', "Whether the Measure tool is active in the current browser view"));

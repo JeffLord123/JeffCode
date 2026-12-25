@@ -74,6 +74,7 @@ export const separateRootMembers: Readonly<Record<string, readonly string[]>> = 
 		'extensions/html-language-features/server',
 		'extensions/ipynb',
 		'extensions/jake',
+		'extensions/jeffcode-local-agent',
 		'extensions/json-language-features',
 		'extensions/json-language-features/server',
 		'extensions/markdown-language-features',

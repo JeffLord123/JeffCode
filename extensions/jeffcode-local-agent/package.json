@@ -1,0 +1,57 @@
+{
+  "name": "jeffcode-local-agent",
+  "displayName": "%displayName%",
+  "description": "%description%",
+  "version": "10.0.0",
+  "publisher": "vscode",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "extensionKind": [
+    "ui"
+  ],
+  "capabilities": {
+    "virtualWorkspaces": false,
+    "untrustedWorkspaces": {
+      "supported": false
+    }
+  },
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./out/extension",
+  "scripts": {
+    "compile": "gulp compile-extension:jeffcode-local-agent",
+    "watch": "gulp watch-extension:jeffcode-local-agent"
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "jeffcode.localAgent.start",
+        "title": "%command.start%",
+        "category": "JeffCode",
+        "icon": "$(hubot)"
+      }
+    ],
+    "configuration": {
+      "title": "%displayName%",
+      "properties": {
+        "jeffcode.localAgent.contextLength": {
+          "type": "integer",
+          "default": 65536,
+          "minimum": 32768,
+          "scope": "machine",
+          "description": "%config.contextLength%"
+        }
+      }
+    }
+  },
+  "devDependencies": {
+    "@types/node": "24.x"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/microsoft/vscode.git"
+  }
+}

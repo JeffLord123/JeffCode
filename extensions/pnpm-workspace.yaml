@@ -18,6 +18,7 @@ packages:
   - html-language-features/server
   - ipynb
   - jake
+  - jeffcode-local-agent
   - json-language-features
   - json-language-features/server
   - markdown-language-features

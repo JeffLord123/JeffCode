@@ -102,7 +102,7 @@ interface IOverlayAnnotation {
 	labelVisible: boolean;
 }
 
-/** Where the label and the delete button of a placed measurement were drawn, in client px. */
+/** Where the label and the delete button of a placed measurement were drawn, in document px. */
 interface IOverlayMeasurementHit {
 	readonly id: string;
 	readonly label: IOverlayBox;
@@ -144,11 +144,54 @@ interface IOverlayGuideDrag {
 /** What the primary button is dragging. */
 type OverlayDrag = IOverlayCreateDrag | IOverlayCrossDrag | IOverlayGuideDrag;
 
+/** The part of the document that the vector layers cover, in document px. */
+interface IOverlayRegion extends IOverlayBox {
+	/** Bottom and right edges of the page itself: the layers never go past them. */
+	readonly pageBottom: number;
+	readonly pageRight: number;
+}
+
+/** An element of a vector layer, with the attributes it was last given. */
+interface IOverlayVectorNode {
+	readonly tag: 'path' | 'text';
+	readonly element: SVGElement;
+	readonly attributes: Map<string, string>;
+}
+
+/**
+ * Draws a vector layer: SVG rather than a canvas, so it stays sharp however far the page is zoomed
+ * in. Consecutive shapes of the same style share one element, and elements are reused from one
+ * drawing to the next. Coordinates are client px at the time of the drawing.
+ */
+interface IOverlayPainter {
+	/** Starts a new drawing, when the page is scrolled to (`scrollX`, `scrollY`). */
+	begin(scrollX: number, scrollY: number): void;
+	fill(color: string, path: string): void;
+	stroke(color: string, width: number, dash: string, path: string): void;
+	/** Text starting at `x` and vertically centered on `y`. */
+	text(text: string, x: number, y: number): void;
+	/** Shows the drawing and removes what is left of the previous one. */
+	end(): void;
+}
+
+/** The pinch the workbench sends to zoom the page in; see {@link IDesignOverlayPageApi.setPinching}. */
+interface IOverlayPinch {
+	/** What {@link wheelRatio} gives for the wheel event of this pinch. */
+	readonly ratio: number;
+	/** Ends the pinch if the workbench never does. */
+	readonly timer: number;
+	/** It leaves the page so close to 100% that the browser then brings it back to exactly 100%. */
+	readonly snaps: boolean;
+}
+
 /**
  * Installs the design overlay in the page it runs in and exposes {@link IDesignOverlayPageApi} on
  * `window[Symbol.for(config.globalKey)]`. It draws ruler guides, the Measure tool and the mirror
- * cover in a canvas over the page, and reports to the workbench through the binding named
- * `config.bindingName`.
+ * cover over the page, and reports to the workbench through the binding named `config.bindingName`.
+ *
+ * It must not slow the page down. What it draws is anchored to the document, so scrolling redraws
+ * nothing; the page is scanned for annotations in small steps while it is idle; and scroll
+ * positions are read when the layout is already known, never forcing the page to compute it again.
  *
  * The page runs it at the start of every new document and when the workbench installs it, so it
  * must not break the page: nothing is added to the DOM until something has to be drawn, every
@@ -213,30 +256,47 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 	const dragThreshold = 3;
 	const capSize = 6;
 	const deleteRadius = 7;
-	const componentDash = [4, 3];
-	const extensionDash = [3, 3];
-	const noDash: number[] = [];
-	/** Annotations are computed for the viewport grown by this many px on each side. */
-	const annotationMargin = 100;
+	const componentDash = '4 3';
+	const extensionDash = '3 3';
+	const noDash = '';
+	const svgNamespace = 'http://www.w3.org/2000/svg';
+	/** How far the layers and the annotations go beyond the viewport, as a part of its size. */
+	const regionMargin = 0.75;
+	/** The layers are moved when the viewport gets closer to their edge than this part of its size. */
+	const regionSlack = 0.25;
+	/** Elements visited in one step of a scan. */
+	const scanStep = 40;
+	/** Longest time a scan takes at once, in ms, so the page never misses a frame because of it. */
+	const scanBudget = 6;
+	/** Time between two scans, in ms: ten times what a scan costs, within these limits. */
+	const minScanDelay = 150;
+	const maxScanDelay = 3000;
+	/** Time without scrolling after which the hovered element is looked up again, in ms. */
+	const settleDelay = 100;
 	const maxScannedElements = 6000;
 	const maxVisitedElements = 30000;
 	const maxGapItems = 60;
 	const maxAnnotations = 1500;
 	const maxGuides = 500;
 	const maxSiblings = 1000;
-	const maxCanvasPixels = 16_000_000;
 	const hostTag = 'jeff-design-overlay';
 	/** The layer that takes the pointer while the user moves around with Zoom and Pan. */
 	const panShieldTag = 'jeff-design-pan';
 	/** Zoom factor per pixel of wheel delta, like Figma: one notch of a mouse wheel zooms by about 20%. */
 	const zoomPerPixel = 0.002;
+	/** Largest zoom of Zoom and Pan: `maxVisualZoom` of `browserView.ts` in the main process. */
+	const maxZoom = 8;
+	/** Below this zoom, the browser brings the page back to 100% at the end of a pinch. */
+	const snapZoom = 1.05;
+	/** How long that takes, in ms, with a margin: the browser drops the zooms made in the meantime. */
+	const snapDuration = 230;
 	const skippedTags = new Set(['script', 'style', 'link', 'meta', 'head', 'title', 'noscript', 'template', 'br', 'wbr']);
 	const measureCategories: readonly DesignMeasureCategory[] = ['gap', 'padding', 'margin', 'components', 'typography'];
 
 	// -- State --------------------------------------------------------------------------------
 
 	let destroyed = false;
-	let state: IDesignOverlayState = { rulers: false, guides: [], measure: false, categories: [], cover: undefined, reportViewport: false, zoom: false };
+	let state: IDesignOverlayState = { rulers: false, guides: [], measure: false, categories: [], cover: undefined, reportViewport: false, zoom: false, inputScale: 1 };
 	let guides: IOverlayGuide[] = [];
 	let draftAxis: DesignGuideAxis | undefined;
 	let draftPosition: number | undefined;
@@ -246,6 +306,8 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 	let annotations: IOverlayAnnotation[] = [];
 	let drag: OverlayDrag | undefined;
 	let programmaticUntil = 0;
+	/** The workbench scrolls the page (Mirror Mode): tell its scrolls from the user's. */
+	let scrolledByWorkbench = false;
 	let lastViewport = '';
 
 	let pointerX = 0;
@@ -264,23 +326,40 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 	/** Zoom and Pan: the drag moving around in the page, with the last pointer position in screen px. */
 	let pan: { readonly pointerId: number; screenX: number; screenY: number } | undefined;
 	let panShield: HTMLElement | undefined;
-	/** Zoom and Pan: the workbench is pinching the page; see {@link IDesignOverlayPageApi.setPinching}. */
-	let pinching = false;
+	/** Zoom and Pan: Ctrl or Cmd is held, so the wheel zooms instead of scrolling. */
+	let zoomKeyHeld = false;
+	/** Zoom and Pan: the zoom being applied, during which the wheel adds to {@link pendingZoom}. */
+	let pinch: IOverlayPinch | undefined;
+	/** Zoom and Pan: set while the browser brings the page back to 100%; the wheel also adds to {@link pendingZoom}. */
+	let snapTimer = 0;
+	/** Zoom and Pan: what to zoom by next, and the pointer position in client px. */
+	let pendingZoom: { readonly clientX: number; readonly clientY: number; readonly factor: number } | undefined;
+	/** Zoom and Pan: {@link wheelRatio} of the user's last wheel event. */
+	let lastWheelRatio = 0;
 
 	/** The host may only be added once the page is loaded, so that it never meets a hydration. */
 	let hostAllowed = false;
+	/** Holds the vector layers, anchored to the document. */
 	let host: HTMLElement | undefined;
-	let canvas: HTMLCanvasElement | undefined;
-	let context: CanvasRenderingContext2D | undefined;
+	let annotationPainter: IOverlayPainter | undefined;
+	let pointerPainter: IOverlayPainter | undefined;
+	let annotationRoot: SVGSVGElement | undefined;
+	/** The part of the document that {@link host} covers. */
+	let region: IOverlayRegion | undefined;
+	let regionDirty = false;
+	/** Where the document's origin is for an absolutely positioned child of its root element. */
+	let originX = 0;
+	let originY = 0;
+	/** Size of the viewport without scrollbars, when last drawn. */
+	let viewWidth = 0;
+	let viewHeight = 0;
+	/** Physical pixels per CSS px, zoom included, when last drawn: lines are snapped to them. */
+	let resolution = 1;
+	/** Covers the viewport while {@link IDesignOverlayState.cover} is set. */
 	let coverElement: HTMLElement | undefined;
+	let coverPanel: HTMLElement | undefined;
 	let coverTitle: HTMLElement | undefined;
 	let coverDetail: HTMLElement | undefined;
-	let hostWidth = 0;
-	let hostHeight = 0;
-	let scaleX = 1;
-	let scaleY = 1;
-	let hatch: CanvasPattern | undefined;
-	let hatchScale = 0;
 	let cursorSheet: CSSStyleSheet | undefined;
 	let cursorValue: string | undefined;
 	let measureContext: CanvasRenderingContext2D | null | undefined;
@@ -288,7 +367,8 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 
 	let frameHandle = 0;
 	let intervalHandle = 0;
-	let mutationTimer = 0;
+	let settleTimer = 0;
+	let innerScrollTimer = 0;
 	let loadTimer = 0;
 	let fallbackTimer = 0;
 	let mutationObserver: MutationObserver | undefined;
@@ -297,9 +377,19 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 	let removeClickSwallow: (() => void) | undefined;
 	const listenerGroups = new Map<string, (() => void)[]>();
 
-	let viewportDirty = false;
+	/** Sizes of the page and of its viewport; `undefined` once they may have changed. */
+	let viewportSizes: Omit<IDesignOverlayViewport, 'scrollX' | 'scrollY' | 'programmatic' | 'visualX' | 'visualY' | 'visualScale'> | undefined;
+
+	/** The scan of the page in progress, and the time it took so far, in ms. */
+	let scan: Generator<void, void, void> | undefined;
+	let scanTime = 0;
+	/** What the previous scan took, in ms. */
+	let scanCost = 0;
+	let scanTimer = 0;
+	let scanIdle = 0;
+	/** The page changed since the scan in progress started. */
+	let scanAgain = false;
 	let annotationsDirty = false;
-	let hoverDirty = false;
 
 	// -- Helpers ------------------------------------------------------------------------------
 
@@ -407,30 +497,50 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 		return { width: width || win.innerWidth, height: height || win.innerHeight };
 	};
 
-	const readViewport = (): IDesignOverlayViewport => {
+	const visualScale = (): number => win.visualViewport?.scale || 1;
+
+	const readViewportSizes = (): NonNullable<typeof viewportSizes> => {
 		const doc = win.document;
 		const size = getViewportSize();
 		const scroller = doc.scrollingElement ?? doc.documentElement;
 		return {
-			scrollX: win.scrollX,
-			scrollY: win.scrollY,
 			innerWidth: win.innerWidth,
 			innerHeight: win.innerHeight,
 			clientWidth: size.width,
 			clientHeight: size.height,
 			documentWidth: scroller ? scroller.scrollWidth : size.width,
 			documentHeight: scroller ? scroller.scrollHeight : size.height,
-			programmatic: win.performance.now() < programmaticUntil,
-			visualX: win.visualViewport?.offsetLeft ?? 0,
-			visualY: win.visualViewport?.offsetTop ?? 0,
-			visualScale: win.visualViewport?.scale ?? 1,
 		};
 	};
 
-	const reportViewportNow = (): void => {
+	const readViewport = (): IDesignOverlayViewport => {
+		viewportSizes ??= readViewportSizes();
+		return {
+			...viewportSizes,
+			scrollX: win.scrollX,
+			scrollY: win.scrollY,
+			programmatic: win.performance.now() < programmaticUntil,
+			visualX: win.visualViewport?.offsetLeft ?? 0,
+			visualY: win.visualViewport?.offsetTop ?? 0,
+			visualScale: visualScale(),
+		};
+	};
+
+	/**
+	 * Tells the workbench where the page is scrolled to. Called by scroll and resize events, before
+	 * the page's own handlers and animations of the frame: the layout is known at that point, so
+	 * reading it costs nothing.
+	 */
+	const reportViewport = (): void => {
+		if (!state.reportViewport) {
+			return;
+		}
 		const viewport = readViewport();
-		lastViewport = JSON.stringify(viewport);
-		notify({ type: 'viewport', viewport });
+		const serialized = JSON.stringify(viewport);
+		if (serialized !== lastViewport) {
+			lastViewport = serialized;
+			notify({ type: 'viewport', viewport });
+		}
 	};
 
 	// -- Host ---------------------------------------------------------------------------------
@@ -441,64 +551,51 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 		}
 	};
 
-	const hostNeeded = (): boolean => state.measure || !!state.cover || draftAxis !== undefined || (state.rulers && guides.length > 0);
+	/** Something is drawn over the page; the cover is apart. */
+	const layersNeeded = (): boolean => state.measure || draftAxis !== undefined || (state.rulers && guides.length > 0);
 
 	const guidesInteractive = (): boolean => !state.measure && state.rulers && guides.length > 0;
 
+	/** Shows, updates or hides the layer covering the whole viewport. */
 	const updateCover = (): void => {
-		const element = coverElement;
-		if (!element || !coverTitle || !coverDetail) {
-			return;
-		}
 		const cover = state.cover;
+		const root = win.document.documentElement;
 		if (!cover) {
-			element.style.setProperty('display', 'none', 'important');
-			coverTitle.textContent = '';
-			coverDetail.textContent = '';
+			coverElement?.remove();
 			return;
 		}
-		element.style.setProperty('display', 'flex', 'important');
-		element.style.setProperty('background', cover.background, 'important');
-		element.style.setProperty('color', cover.foreground, 'important');
-		coverTitle.textContent = cover.title;
-		coverDetail.textContent = cover.detail;
-		coverDetail.style.setProperty('display', cover.detail ? 'block' : 'none', 'important');
+		if (!hostAllowed || !root) {
+			return;
+		}
+		if (!coverElement) {
+			coverElement = createCover(win.document);
+		}
+		if (coverPanel && coverTitle && coverDetail) {
+			coverPanel.style.setProperty('background', cover.background, 'important');
+			coverPanel.style.setProperty('color', cover.foreground, 'important');
+			coverTitle.textContent = cover.title;
+			coverDetail.textContent = cover.detail;
+			coverDetail.style.setProperty('display', cover.detail ? 'block' : 'none', 'important');
+		}
+		if (coverElement.parentNode !== root) {
+			root.appendChild(coverElement);
+		}
 	};
 
-	const createHost = (doc: Document): HTMLElement => {
+	const createCover = (doc: Document): HTMLElement => {
 		const element = doc.createElement(hostTag);
 		setStyles(element, [
 			['all', 'initial'],
 			['position', 'fixed'],
 			['top', '0'],
+			['right', '0'],
+			['bottom', '0'],
 			['left', '0'],
-			['width', '0px'],
-			['height', '0px'],
 			['z-index', '2147483647'],
-			['pointer-events', 'none'],
 			['display', 'block'],
 			['contain', 'strict'],
-			['overflow', 'hidden'],
-			['margin', '0'],
-			['padding', '0'],
-			['border', '0'],
-			['background', 'transparent'],
 		]);
 		const shadow = element.attachShadow({ mode: 'closed' });
-
-		const surface = doc.createElement('canvas');
-		setStyles(surface, [
-			['position', 'absolute'],
-			['top', '0'],
-			['left', '0'],
-			['display', 'block'],
-			['margin', '0'],
-			['padding', '0'],
-			['border', '0'],
-			['pointer-events', 'none'],
-		]);
-		shadow.appendChild(surface);
-
 		const cover = doc.createElement('div');
 		setStyles(cover, [
 			['position', 'absolute'],
@@ -506,7 +603,7 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 			['right', '0'],
 			['bottom', '0'],
 			['left', '0'],
-			['display', 'none'],
+			['display', 'flex'],
 			['flex-direction', 'column'],
 			['align-items', 'center'],
 			['justify-content', 'center'],
@@ -525,71 +622,226 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 		setStyles(detail, [['font-size', '13px'], ['line-height', '1.5'], ['opacity', '0.8'], ['max-width', '420px']]);
 		cover.append(title, detail);
 		shadow.appendChild(cover);
-
-		canvas = surface;
-		context = surface.getContext('2d') ?? undefined;
-		coverElement = cover;
+		coverPanel = cover;
 		coverTitle = title;
 		coverDetail = detail;
-		hostWidth = -1;
-		hostHeight = -1;
-		hatch = undefined;
 		return element;
 	};
 
-	/** Sizes the host to the viewport and the canvas to the device pixels it covers. */
-	const sizeHost = (element: HTMLElement): void => {
-		const surface = canvas;
-		if (!surface) {
-			return;
-		}
-		const { width, height } = getViewportSize();
-		if (width !== hostWidth || height !== hostHeight) {
-			hostWidth = width;
-			hostHeight = height;
-			element.style.setProperty('width', `${width}px`, 'important');
-			element.style.setProperty('height', `${height}px`, 'important');
-			surface.style.setProperty('width', `${width}px`, 'important');
-			surface.style.setProperty('height', `${height}px`, 'important');
-		}
-		let ratio = win.devicePixelRatio || 1;
-		if (width * height * ratio * ratio > maxCanvasPixels) {
-			ratio = Math.sqrt(maxCanvasPixels / Math.max(1, width * height));
-		}
-		const pixelWidth = Math.max(1, Math.round(width * ratio));
-		const pixelHeight = Math.max(1, Math.round(height * ratio));
-		if (surface.width !== pixelWidth) {
-			surface.width = pixelWidth;
-		}
-		if (surface.height !== pixelHeight) {
-			surface.height = pixelHeight;
-		}
-		scaleX = width > 0 ? pixelWidth / width : 1;
-		scaleY = height > 0 ? pixelHeight / height : 1;
+	/** At most three decimals: enough for any zoom, and short paths. */
+	const coordinate = (value: number): string => String(Math.round(value * 1000) / 1000);
+
+	const createPainter = (group: SVGGElement): IOverlayPainter => {
+		const nodes: IOverlayVectorNode[] = [];
+		let count = 0;
+		let style = '';
+		let styleAttributes: readonly (readonly [string, string])[] = [];
+		let paths: string[] = [];
+
+		const setAttribute = (node: IOverlayVectorNode, name: string, value: string): void => {
+			if (node.attributes.get(name) !== value) {
+				node.attributes.set(name, value);
+				node.element.setAttribute(name, value);
+			}
+		};
+
+		const take = (tag: 'path' | 'text'): IOverlayVectorNode => {
+			const current = nodes[count];
+			if (current?.tag === tag) {
+				count++;
+				return current;
+			}
+			const node: IOverlayVectorNode = { tag, element: win.document.createElementNS(svgNamespace, tag) as SVGElement, attributes: new Map() };
+			if (current) {
+				current.element.replaceWith(node.element);
+			} else {
+				group.appendChild(node.element);
+			}
+			nodes[count++] = node;
+			return node;
+		};
+
+		const flush = (): void => {
+			if (paths.length === 0) {
+				return;
+			}
+			const node = take('path');
+			for (const [name, value] of styleAttributes) {
+				setAttribute(node, name, value);
+			}
+			setAttribute(node, 'd', paths.join(''));
+			paths = [];
+			style = '';
+		};
+
+		const add = (key: string, attributes: () => readonly (readonly [string, string])[], path: string): void => {
+			if (key !== style) {
+				flush();
+				style = key;
+				styleAttributes = attributes();
+			}
+			paths.push(path);
+		};
+
+		return {
+			begin: (scrollX, scrollY) => {
+				count = 0;
+				style = '';
+				paths = [];
+				group.setAttribute('transform', `translate(${coordinate(scrollX - (region?.left ?? 0))} ${coordinate(scrollY - (region?.top ?? 0))})`);
+			},
+			fill: (color, path) => add(`fill ${color}`, () => [['fill', color], ['stroke', 'none'], ['stroke-width', '0'], ['stroke-dasharray', 'none']], path),
+			stroke: (color, width, dash, path) => add(`stroke ${color} ${width} ${dash}`, () => [['fill', 'none'], ['stroke', color], ['stroke-width', String(width)], ['stroke-dasharray', dash || 'none']], path),
+			text: (text, x, y) => {
+				flush();
+				const node = take('text');
+				setAttribute(node, 'dominant-baseline', 'central');
+				setAttribute(node, 'x', coordinate(x));
+				setAttribute(node, 'y', coordinate(y));
+				if (node.element.textContent !== text) {
+					node.element.textContent = text;
+				}
+			},
+			end: () => {
+				flush();
+				for (const node of nodes.splice(count)) {
+					node.element.remove();
+				}
+			},
+		};
 	};
 
-	/** Creates the host if needed and makes sure it is attached; false while it may not exist yet. */
+	const createLayer = (doc: Document, shadow: ShadowRoot): { readonly root: SVGSVGElement; readonly painter: IOverlayPainter } => {
+		const root = doc.createElementNS(svgNamespace, 'svg') as SVGSVGElement;
+		root.setAttribute('width', '100%');
+		root.setAttribute('height', '100%');
+		for (const [property, value] of [['position', 'absolute'], ['top', '0'], ['left', '0'], ['display', 'block'], ['overflow', 'hidden'], ['pointer-events', 'none']]) {
+			root.style.setProperty(property, value);
+		}
+		const group = doc.createElementNS(svgNamespace, 'g') as SVGGElement;
+		group.style.setProperty('font', labelFont);
+		group.style.setProperty('fill', labelColor);
+		root.appendChild(group);
+		shadow.appendChild(root);
+		return { root, painter: createPainter(group) };
+	};
+
+	/** The 45-degree hatch of gap annotations. */
+	const createHatch = (doc: Document): SVGElement => {
+		const definitions = doc.createElementNS(svgNamespace, 'defs') as SVGElement;
+		const pattern = doc.createElementNS(svgNamespace, 'pattern');
+		pattern.setAttribute('id', 'hatch');
+		pattern.setAttribute('width', '6');
+		pattern.setAttribute('height', '6');
+		pattern.setAttribute('patternUnits', 'userSpaceOnUse');
+		const lines = doc.createElementNS(svgNamespace, 'path');
+		lines.setAttribute('d', 'M0 6L6 0M-3 3L3 -3M3 9L9 3');
+		lines.setAttribute('stroke', gapHatch);
+		lines.setAttribute('fill', 'none');
+		pattern.appendChild(lines);
+		definitions.appendChild(pattern);
+		return definitions;
+	};
+
+	const createHost = (doc: Document): HTMLElement => {
+		const element = doc.createElement(hostTag);
+		setStyles(element, [
+			['all', 'initial'],
+			// Anchored to the document: the layers scroll with the page without being redrawn.
+			['position', 'absolute'],
+			['top', '0'],
+			['left', '0'],
+			['width', '0px'],
+			['height', '0px'],
+			['z-index', '2147483647'],
+			['pointer-events', 'none'],
+			['display', 'block'],
+			['contain', 'strict'],
+			['overflow', 'hidden'],
+			['margin', '0'],
+			['padding', '0'],
+			['border', '0'],
+			['background', 'transparent'],
+		]);
+		const shadow = element.attachShadow({ mode: 'closed' });
+		const annotationLayer = createLayer(doc, shadow);
+		annotationLayer.root.prepend(createHatch(doc));
+		annotationRoot = annotationLayer.root;
+		annotationPainter = annotationLayer.painter;
+		pointerPainter = createLayer(doc, shadow).painter;
+		region = undefined;
+		return element;
+	};
+
+	/** Whether the layers cover the viewport, with some room to scroll before they no longer do. */
+	const regionCoversViewport = (): boolean => {
+		if (!region) {
+			return false;
+		}
+		const { width, height } = getViewportSize();
+		const left = win.scrollX;
+		const top = win.scrollY;
+		const slackX = width * regionSlack;
+		const slackY = height * regionSlack;
+		return region.left <= Math.max(Math.min(0, left), left - slackX)
+			&& region.top <= Math.max(Math.min(0, top), top - slackY)
+			&& region.right >= left + width - 1 && (region.right >= left + width + slackX || region.right >= region.pageRight)
+			&& region.bottom >= top + height - 1 && (region.bottom >= top + height + slackY || region.bottom >= region.pageBottom);
+	};
+
+	/** Moves the layers around the viewport. They must then be drawn again. */
+	const placeRegion = (element: HTMLElement): void => {
+		const doc = win.document;
+		const { width, height } = getViewportSize();
+		const scroller = doc.scrollingElement ?? doc.documentElement;
+		// The size of the page itself: the layers must neither make it longer nor keep it long.
+		element.style.setProperty('width', '0px', 'important');
+		element.style.setProperty('height', '0px', 'important');
+		element.style.setProperty('left', '0px', 'important');
+		element.style.setProperty('top', '0px', 'important');
+		const sx = win.scrollX;
+		const sy = win.scrollY;
+		const pageRight = Math.max(sx + width, scroller.scrollWidth);
+		const pageBottom = Math.max(sy + height, scroller.scrollHeight);
+		const next: IOverlayRegion = {
+			left: Math.floor(Math.max(Math.min(0, sx), sx - width * regionMargin)),
+			top: Math.floor(Math.max(Math.min(0, sy), sy - height * regionMargin)),
+			right: Math.floor(Math.min(pageRight, sx + width * (1 + regionMargin))),
+			bottom: Math.floor(Math.min(pageBottom, sy + height * (1 + regionMargin))),
+			pageRight: Math.floor(pageRight),
+			pageBottom: Math.floor(pageBottom),
+		};
+		// A margin or a border of the root element moves what is positioned in it.
+		const origin = element.getBoundingClientRect();
+		originX = origin.left + sx;
+		originY = origin.top + sy;
+		element.style.setProperty('left', `${next.left - originX}px`, 'important');
+		element.style.setProperty('top', `${next.top - originY}px`, 'important');
+		element.style.setProperty('width', `${next.right - next.left}px`, 'important');
+		element.style.setProperty('height', `${next.bottom - next.top}px`, 'important');
+		region = next;
+	};
+
+	/** Creates the layers if needed and makes sure they are attached; false while they may not exist yet. */
 	const ensureHost = (): boolean => {
 		const doc = win.document;
 		const root = doc.documentElement;
 		if (!hostAllowed || !root) {
 			return false;
 		}
-		let element = host;
-		if (!element) {
-			element = createHost(doc);
-			host = element;
-			updateCover();
+		if (!host) {
+			host = createHost(doc);
 		}
-		if (element.parentNode !== root) {
-			root.appendChild(element);
+		if (host.parentNode !== root) {
+			root.appendChild(host);
+			region = undefined;
 		}
-		sizeHost(element);
 		return true;
 	};
 
 	const removeHost = (): void => {
 		host?.remove();
+		region = undefined;
 	};
 
 	// -- Cursor -------------------------------------------------------------------------------
@@ -657,71 +909,64 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 
 	const pillWidth = (text: string): number => Math.ceil(measureText(text)) + pillPadding * 2;
 
+	/** Snaps a coordinate to the physical pixels, so edges stay crisp at any zoom. */
+	const snap = (value: number): number => Math.round(value * resolution) / resolution;
+
+	const boxPath = (left: number, top: number, width: number, height: number): string =>
+		`M${coordinate(left)} ${coordinate(top)}h${coordinate(width)}v${coordinate(height)}h${coordinate(-width)}z`;
+
+	const circlePath = (x: number, y: number, radius: number): string =>
+		`M${coordinate(x - radius)} ${coordinate(y)}a${radius} ${radius} 0 1 0 ${radius * 2} 0a${radius} ${radius} 0 1 0 ${-radius * 2} 0z`;
+
+	/** The background of a label. */
+	const pillPath = (left: number, top: number, width: number): string => {
+		const r = pillRadius;
+		const corner = (dx: number, dy: number): string => `a${r} ${r} 0 0 1 ${dx} ${dy}`;
+		return `M${coordinate(left + r)} ${coordinate(top)}h${coordinate(width - 2 * r)}${corner(r, r)}v${pillHeight - 2 * r}${corner(-r, r)}h${coordinate(2 * r - width)}${corner(-r, -r)}v${2 * r - pillHeight}${corner(r, -r)}z`;
+	};
+
 	/** Draws a label; returns its box in client px. */
-	const drawPill = (ctx: CanvasRenderingContext2D, text: string, left: number, top: number, color: string): IOverlayBox => {
+	const drawPill = (ctx: IOverlayPainter, text: string, left: number, top: number, color: string): IOverlayBox => {
 		const width = pillWidth(text);
-		const x = Math.round(left);
-		const y = Math.round(top);
-		ctx.fillStyle = color;
-		ctx.beginPath();
-		ctx.roundRect(x, y, width, pillHeight, pillRadius);
-		ctx.fill();
-		ctx.fillStyle = labelColor;
-		ctx.fillText(text, x + pillPadding, y + pillHeight / 2 + 0.5);
+		const x = snap(left);
+		const y = snap(top);
+		ctx.fill(color, pillPath(x, y, width));
+		ctx.text(text, x + pillPadding, y + pillHeight / 2 + 0.5);
 		return { left: x, top: y, right: x + width, bottom: y + pillHeight };
 	};
 
-	const drawCenteredPill = (ctx: CanvasRenderingContext2D, text: string, centerX: number, centerY: number, color: string): IOverlayBox =>
+	const drawCenteredPill = (ctx: IOverlayPainter, text: string, centerX: number, centerY: number, color: string): IOverlayBox =>
 		drawPill(ctx, text, centerX - pillWidth(text) / 2, centerY - pillHeight / 2, color);
 
 	/** Strokes a line; horizontal and vertical lines are snapped to whole pixels to stay crisp. */
-	const strokeLine = (ctx: CanvasRenderingContext2D, x1: number, y1: number, x2: number, y2: number, width: number, color: string, dash: number[] = noDash): void => {
+	const strokeLine = (ctx: IOverlayPainter, x1: number, y1: number, x2: number, y2: number, width: number, color: string, dash: string = noDash): void => {
 		const offset = width % 2 === 1 ? 0.5 : 0;
-		ctx.strokeStyle = color;
-		ctx.lineWidth = width;
-		ctx.setLineDash(dash);
-		ctx.beginPath();
+		let path: string;
 		if (x1 === x2) {
-			const x = Math.round(x1) + offset;
-			ctx.moveTo(x, y1);
-			ctx.lineTo(x, y2);
+			path = `M${coordinate(snap(x1) + offset)} ${coordinate(y1)}V${coordinate(y2)}`;
 		} else if (y1 === y2) {
-			const y = Math.round(y1) + offset;
-			ctx.moveTo(x1, y);
-			ctx.lineTo(x2, y);
+			path = `M${coordinate(x1)} ${coordinate(snap(y1) + offset)}H${coordinate(x2)}`;
 		} else {
-			ctx.moveTo(x1, y1);
-			ctx.lineTo(x2, y2);
+			path = `M${coordinate(x1)} ${coordinate(y1)}L${coordinate(x2)} ${coordinate(y2)}`;
 		}
-		ctx.stroke();
-		if (dash !== noDash) {
-			ctx.setLineDash(noDash);
-		}
+		ctx.stroke(color, width, dash, path);
 	};
 
-	const strokeBox = (ctx: CanvasRenderingContext2D, box: IOverlayBox, color: string, dash: number[] = noDash): void => {
-		const left = Math.round(box.left);
-		const top = Math.round(box.top);
-		const width = Math.round(box.right) - left;
-		const height = Math.round(box.bottom) - top;
-		ctx.strokeStyle = color;
-		ctx.lineWidth = 1;
-		ctx.setLineDash(dash);
-		ctx.strokeRect(left + 0.5, top + 0.5, Math.max(0, width - 1), Math.max(0, height - 1));
-		if (dash !== noDash) {
-			ctx.setLineDash(noDash);
-		}
+	const strokeBox = (ctx: IOverlayPainter, box: IOverlayBox, color: string, dash: string = noDash): void => {
+		const left = snap(box.left);
+		const top = snap(box.top);
+		ctx.stroke(color, 1, dash, boxPath(left + 0.5, top + 0.5, Math.max(0, snap(box.right) - left - 1), Math.max(0, snap(box.bottom) - top - 1)));
 	};
 
 	/** Fills a rectangle given in client px, snapped to whole pixels. */
-	const fillBox = (ctx: CanvasRenderingContext2D, x: number, y: number, width: number, height: number): void => {
-		const left = Math.round(x);
-		const top = Math.round(y);
-		ctx.fillRect(left, top, Math.round(x + width) - left, Math.round(y + height) - top);
+	const fillBox = (ctx: IOverlayPainter, color: string, x: number, y: number, width: number, height: number): void => {
+		const left = snap(x);
+		const top = snap(y);
+		ctx.fill(color, boxPath(left, top, snap(x + width) - left, snap(y + height) - top));
 	};
 
 	/** A line with end caps, e.g. a distance between two edges. */
-	const drawDimension = (ctx: CanvasRenderingContext2D, axis: DesignGuideAxis, from: number, to: number, cross: number, width: number): void => {
+	const drawDimension = (ctx: IOverlayPainter, axis: DesignGuideAxis, from: number, to: number, cross: number, width: number): void => {
 		const half = capSize / 2;
 		if (axis === 'x') {
 			strokeLine(ctx, from, cross, to, cross, width, measureColor);
@@ -734,7 +979,7 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 		}
 	};
 
-	const drawEdge = (ctx: CanvasRenderingContext2D, edge: IOverlayEdge): void => {
+	const drawEdge = (ctx: IOverlayPainter, edge: IOverlayEdge): void => {
 		if (edge.side === 'left' || edge.side === 'right') {
 			strokeLine(ctx, edge.position, edge.from, edge.position, edge.to, 2, measureColor);
 		} else {
@@ -742,57 +987,12 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 		}
 	};
 
-	const drawDeleteButton = (ctx: CanvasRenderingContext2D, x: number, y: number): void => {
-		ctx.fillStyle = measureColor;
-		ctx.beginPath();
-		ctx.arc(x, y, deleteRadius, 0, Math.PI * 2);
-		ctx.fill();
-		ctx.strokeStyle = labelColor;
-		ctx.lineWidth = 1;
-		ctx.setLineDash(noDash);
-		ctx.stroke();
+	const drawDeleteButton = (ctx: IOverlayPainter, x: number, y: number): void => {
+		const circle = circlePath(x, y, deleteRadius);
+		ctx.fill(measureColor, circle);
+		ctx.stroke(labelColor, 1, noDash, circle);
 		const arm = 2.5;
-		ctx.lineWidth = 1.5;
-		ctx.beginPath();
-		ctx.moveTo(x - arm, y - arm);
-		ctx.lineTo(x + arm, y + arm);
-		ctx.moveTo(x + arm, y - arm);
-		ctx.lineTo(x - arm, y + arm);
-		ctx.stroke();
-	};
-
-	/** The 45-degree hatch of gap annotations, one canvas pixel per device pixel. */
-	const getHatch = (ctx: CanvasRenderingContext2D): CanvasPattern | undefined => {
-		const scale = scaleX;
-		if (hatch && hatchScale === scale) {
-			return hatch;
-		}
-		hatch = undefined;
-		hatchScale = scale;
-		const size = Math.max(2, Math.round(6 * scale));
-		const tile = win.document.createElement('canvas');
-		tile.width = size;
-		tile.height = size;
-		const tileContext = tile.getContext('2d');
-		if (!tileContext) {
-			return undefined;
-		}
-		tileContext.strokeStyle = gapHatch;
-		tileContext.lineWidth = Math.max(1, scale);
-		tileContext.beginPath();
-		tileContext.moveTo(0, size);
-		tileContext.lineTo(size, 0);
-		tileContext.moveTo(-size / 2, size / 2);
-		tileContext.lineTo(size / 2, -size / 2);
-		tileContext.moveTo(size / 2, size * 1.5);
-		tileContext.lineTo(size * 1.5, size / 2);
-		tileContext.stroke();
-		const pattern = ctx.createPattern(tile, 'repeat');
-		if (pattern) {
-			pattern.setTransform({ a: 1 / scale, b: 0, c: 0, d: 1 / scale, e: 0, f: 0 });
-			hatch = pattern;
-		}
-		return hatch;
+		ctx.stroke(labelColor, 1.5, noDash, `M${coordinate(x - arm)} ${coordinate(y - arm)}l${2 * arm} ${2 * arm}m0 ${-2 * arm}l${-2 * arm} ${2 * arm}`);
 	};
 
 	// -- Elements under the pointer -----------------------------------------------------------
@@ -991,7 +1191,7 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 	 * Draws a measurement between two anchors: the line at `cross`, its end caps, dashed extension
 	 * lines to anchored edges that do not reach the line, and the distance label. Returns the label.
 	 */
-	const drawMeasurement = (ctx: CanvasRenderingContext2D, axis: DesignGuideAxis, start: IOverlayAnchor, end: IOverlayAnchor, cross: number, width: number): IOverlayBox => {
+	const drawMeasurement = (ctx: IOverlayPainter, axis: DesignGuideAxis, start: IOverlayAnchor, end: IOverlayAnchor, cross: number, width: number): IOverlayBox => {
 		const startPosition = resolveAnchor(start);
 		const endPosition = resolveAnchor(end);
 		const horizontal = axis === 'x';
@@ -1021,7 +1221,10 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 		return horizontal ? drawCenteredPill(ctx, label, (a + b) / 2, line, measureColor) : drawCenteredPill(ctx, label, line, (a + b) / 2, measureColor);
 	};
 
-	const hitMeasurement = (x: number, y: number): { readonly id: string; readonly button: boolean } | undefined => {
+	/** The placed measurement at a client point. */
+	const hitMeasurement = (clientX: number, clientY: number): { readonly id: string; readonly button: boolean } | undefined => {
+		const x = clientX + win.scrollX;
+		const y = clientY + win.scrollY;
 		for (let index = measurementHits.length - 1; index >= 0; index--) {
 			const hit = measurementHits[index];
 			const dx = x - hit.buttonX;
@@ -1201,7 +1404,6 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 				break;
 			}
 		}
-		hoverDirty = true;
 		syncFeatures();
 	};
 
@@ -1287,6 +1489,7 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 			draftPosition = Math.round(draftAxis === 'x' ? pointerX + win.scrollX : pointerY + win.scrollY);
 			draftMoved = true;
 		}
+		const previousGuideId = hoverGuideId;
 		if (drag?.kind === 'guide') {
 			moveGuide(drag);
 		} else if (!drag && guidesInteractive()) {
@@ -1296,14 +1499,15 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 				updateCursor();
 			}
 		}
-		hoverDirty = true;
-		requestFrame();
+		// With guides only, moving the pointer over the page changes nothing unless it meets one.
+		if (state.measure || drag || draftAxis !== undefined || hoverGuideId !== undefined || previousGuideId !== undefined) {
+			requestFrame();
+		}
 	};
 
 	const onPointerOut = (event: PointerEvent): void => {
 		if (event.isPrimary && event.relatedTarget === null) {
 			pointerInside = false;
-			hoverDirty = true;
 			requestFrame();
 		}
 	};
@@ -1319,7 +1523,6 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 				pointerY = event.clientY;
 				pointerInside = true;
 				startMeasureDrag(pointerX, pointerY);
-				hoverDirty = true;
 				syncFeatures();
 			}
 			return;
@@ -1380,7 +1583,6 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 			} else if (deleting && hoverMeasurementId !== undefined && !drag && !isEditableFocused()) {
 				block(event);
 				removeMeasurement(hoverMeasurementId);
-				hoverDirty = true;
 				requestFrame();
 			}
 			return;
@@ -1410,23 +1612,62 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 		}
 	};
 
+	/** Looks up what is under the pointer again once the page stopped moving. */
+	const settleSoon = (): void => {
+		win.clearTimeout(settleTimer);
+		settleTimer = win.setTimeout(requestFrame, settleDelay);
+	};
+
+	/** A large part of the page scrolls on its own, e.g. the content of an app with fixed bars. */
+	const isMainScroller = (target: EventTarget | null): boolean =>
+		target instanceof win.Element && target.clientWidth * target.clientHeight > win.innerWidth * win.innerHeight * 0.4;
+
 	const onScroll = (event: Event): void => {
 		const doc = win.document;
-		if (state.reportViewport && (event.target === doc || event.target === doc.documentElement || event.target === doc.scrollingElement)) {
-			viewportDirty = true;
+		const documentScroll = event.target === doc || event.target === doc.documentElement || event.target === doc.scrollingElement;
+		if (documentScroll) {
+			reportViewport();
+		}
+		if (!layersNeeded()) {
+			return;
+		}
+		// The layers scroll with the document: nothing is drawn until the viewport gets near their
+		// edge, or while a drag follows the pointer.
+		if (drag || draftAxis !== undefined || (documentScroll && !regionCoversViewport())) {
+			requestFrame();
 		}
 		if (state.measure) {
-			annotationsDirty = true;
+			if (!documentScroll && annotationRoot && isMainScroller(event.target)) {
+				// The annotations do not follow this scroll: hide them until it stops.
+				annotationRoot.style.setProperty('visibility', 'hidden');
+				win.clearTimeout(scanTimer);
+				win.clearTimeout(innerScrollTimer);
+				scanTimer = 0;
+				innerScrollTimer = win.setTimeout(() => startScan(), settleDelay);
+			} else {
+				requestScan();
+			}
+			settleSoon();
 		}
-		hoverDirty = true;
-		requestFrame();
 	};
 
 	const onResize = (): void => {
-		viewportDirty = state.reportViewport;
-		annotationsDirty = state.measure;
-		hoverDirty = true;
-		requestFrame();
+		viewportSizes = undefined;
+		reportViewport();
+		if (layersNeeded()) {
+			regionDirty = true;
+			requestScan();
+			requestFrame();
+		}
+	};
+
+	/** The visible part of a zoomed-in page moved or changed size; its layout did not. */
+	const onVisualViewportChange = (): void => {
+		reportViewport();
+		if (layersNeeded()) {
+			// Snap the lines to the physical pixels of the new zoom, once it is reached.
+			settleSoon();
+		}
 	};
 
 	const onUserInput = (): void => {
@@ -1434,9 +1675,6 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 	};
 
 	const onMutations = (records: MutationRecord[]): void => {
-		if (destroyed || mutationTimer) {
-			return;
-		}
 		const ownRecord = (record: MutationRecord): boolean => {
 			if (record.target === host) {
 				return true;
@@ -1445,32 +1683,37 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 				return false;
 			}
 			const nodes = [...record.addedNodes, ...record.removedNodes];
-			return nodes.length > 0 && nodes.every(node => node === host || (node as Element).localName === panShieldTag);
+			return nodes.length > 0 && nodes.every(node => node === host || node === coverElement || (node as Element).localName === panShieldTag);
 		};
-		if (records.every(ownRecord)) {
+		if (destroyed || records.every(ownRecord)) {
 			return;
 		}
-		mutationTimer = win.setTimeout(() => {
-			mutationTimer = 0;
-			annotationsDirty = true;
-			hoverDirty = true;
-			requestFrame();
-		}, 120);
+		// Known changes are enough until the next scan: a page that animates its elements would
+		// otherwise pay for a record of every change.
+		mutationObserver?.disconnect();
+		requestScan();
+	};
+
+	const observeMutations = (): void => {
+		mutationObserver?.observe(win.document, { subtree: true, childList: true, attributes: true, characterData: true });
 	};
 
 	const onInterval = (): void => {
-		if (destroyed || !hostNeeded()) {
+		if (destroyed) {
 			return;
 		}
-		if (hostAllowed && (!host || !host.isConnected)) {
+		if (state.cover && coverElement && !coverElement.isConnected) {
+			updateCover();
+		}
+		if (!layersNeeded()) {
+			return;
+		}
+		if (hostAllowed && !host?.isConnected) {
 			// The page replaced the document element or removed the host.
 			requestFrame();
 		}
-		if (state.measure) {
-			annotationsDirty = true;
-			hoverDirty = true;
-			requestFrame();
-		}
+		// Some changes are not mutations, such as style rules matching the pointer or a media query.
+		requestScan();
 		if (cursorValue) {
 			// Some pages reset the adopted style sheets.
 			setCursor(cursorValue);
@@ -1533,27 +1776,108 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 		updatePanShield();
 	};
 
-	const onZoomWheel = (event: WheelEvent): void => {
-		if (pinching) {
-			// The Ctrl+wheel event of the pinch the workbench sends: it zooms the page in.
+	/** The wheel delta in screen px: the browser divides it by the zoom and the scale of the page. */
+	const wheelDelta = (event: WheelEvent): number => event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 400 : 1) * visualScale() * state.inputScale;
+
+	/**
+	 * Screen px per unit of `wheelDeltaY`. It only depends on the device: constant for a mouse, and
+	 * given by the zoom factor for the wheel event of a pinch (see {@link pinchRatio}).
+	 */
+	const wheelRatio = (event: WheelEvent): number => {
+		const units = (event as WheelEvent & { readonly wheelDeltaY?: number }).wheelDeltaY;
+		return units ? Math.abs(wheelDelta(event) / units) : 0;
+	};
+
+	/** The browser gives the wheel event of a pinch 100 px per natural logarithm of its factor, and 120 units. */
+	const pinchRatio = (factor: number): number => 100 * Math.abs(Math.log(factor)) / 120;
+
+	/** The workbench is about to pinch the page by `factor`, or is done when `undefined`. */
+	const setPinch = (factor: number | undefined): void => {
+		if (pinch) {
+			win.clearTimeout(pinch.timer);
+			if (factor === undefined && pinch.snaps) {
+				win.clearTimeout(snapTimer);
+				snapTimer = win.setTimeout(() => {
+					snapTimer = 0;
+					applyPendingZoom();
+				}, snapDuration);
+			}
+			pinch = undefined;
+		}
+		if (factor !== undefined) {
+			pinch = { ratio: pinchRatio(factor), timer: win.setTimeout(() => setPinch(undefined), 1000), snaps: visualScale() * factor < snapZoom };
+		} else {
+			applyPendingZoom();
+		}
+	};
+
+	/** Asks the workbench for the zoom the user made since the last one, unless one is under way. */
+	const applyPendingZoom = (): void => {
+		const zoom = pendingZoom;
+		if (pinch || snapTimer || !zoom || !state.zoom || destroyed) {
 			return;
 		}
-		if (event.ctrlKey || event.metaKey) {
-			// Zoom in at the pointer instead of zooming the whole page (which would change its layout).
-			block(event);
-			const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 400 : 1;
-			const factor = clamp(Math.exp(-event.deltaY * unit * zoomPerPixel), 0.5, 2);
-			const point = visualPoint(event.clientX, event.clientY);
-			notify({ type: 'zoom', x: point.x, y: point.y, factor });
-		} else if (panShield && event.target === panShield) {
-			// The wheel events the workbench sends to move around: the page's handlers must not see them.
-			event.stopImmediatePropagation();
+		pendingZoom = undefined;
+		const scale = visualScale();
+		let factor = clamp(scale * zoom.factor, 1, maxZoom) / scale;
+		if (Math.abs(factor - 1) < 0.002) {
+			return;
 		}
+		if (Math.abs(pinchRatio(factor) - lastWheelRatio) < 0.03) {
+			// The wheel event of this pinch would look like the user's own: zoom slightly further.
+			factor *= factor > 1 ? 1.08 : 1 / 1.08;
+		}
+		const point = visualPoint(zoom.clientX, zoom.clientY);
+		setPinch(factor);
+		notify({ type: 'zoom', x: point.x, y: point.y, factor });
+	};
+
+	/** Zooms at a client point. Every step counts, including those made while a zoom is applied. */
+	const zoomBy = (clientX: number, clientY: number, factor: number): void => {
+		pendingZoom = { clientX, clientY, factor: (pendingZoom?.factor ?? 1) * factor };
+		applyPendingZoom();
+	};
+
+	/**
+	 * Listens to the wheel. Only a listener that can cancel the event keeps the page from scrolling
+	 * smoothly, since every scroll then waits for the page: use one only while Ctrl or Cmd is held.
+	 */
+	const updateZoomKey = (held: boolean): void => {
+		zoomKeyHeld = held && state.zoom;
+		setListeners('wheel', state.zoom && !zoomKeyHeld, () => [listen<WheelEvent>(win, 'wheel', onZoomWheel, { capture: true, passive: true })]);
+		setListeners('zoomWheel', zoomKeyHeld, () => [listen<WheelEvent>(win, 'wheel', onZoomWheel, { capture: true, passive: false })]);
+	};
+
+	const onZoomWheel = (event: WheelEvent): void => {
+		if (!event.ctrlKey && !event.metaKey) {
+			if (panShield && event.target === panShield) {
+				// The wheel events the workbench sends to move around: the page's handlers must not see them.
+				event.stopImmediatePropagation();
+			}
+			return;
+		}
+		event.stopImmediatePropagation();
+		const delta = wheelDelta(event);
+		const ratio = wheelRatio(event);
+		if (delta === 0 || (pinch && Math.abs(ratio - pinch.ratio) < 0.02)) {
+			// The wheel event of the pinch the workbench sends: left alone, it zooms the page in.
+			return;
+		}
+		if (!zoomKeyHeld && Math.abs(delta) < 50) {
+			// Ctrl is not held: a pinch of the touchpad, which the browser already turns into a zoom.
+			return;
+		}
+		if (zoomKeyHeld) {
+			event.preventDefault();
+		}
+		lastWheelRatio = ratio;
+		zoomBy(event.clientX, event.clientY, clamp(Math.exp(-delta * zoomPerPixel), 0.5, 2));
 	};
 
 	const isSpace = (event: KeyboardEvent): boolean => event.code === 'Space' || event.key === ' ';
 
 	const onZoomKeyDown = (event: KeyboardEvent): void => {
+		updateZoomKey(event.ctrlKey || event.metaKey);
 		if (event.ctrlKey || event.metaKey || event.altKey || isEditableFocused()) {
 			return;
 		}
@@ -1567,14 +1891,13 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 		} else if (event.shiftKey && event.code === 'Digit0') {
 			// Shift+0: back to 100%, like in Figma.
 			block(event);
-			const scale = win.visualViewport?.scale ?? 1;
-			if (scale !== 1) {
-				notify({ type: 'zoom', x: 0, y: 0, factor: 1 / scale });
-			}
+			pendingZoom = undefined;
+			zoomBy(win.visualViewport?.offsetLeft ?? 0, win.visualViewport?.offsetTop ?? 0, 1 / visualScale());
 		}
 	};
 
 	const onZoomKeyUp = (event: KeyboardEvent): void => {
+		updateZoomKey(event.ctrlKey || event.metaKey);
 		if (spaceHeld && isSpace(event)) {
 			block(event);
 			spaceHeld = false;
@@ -1603,6 +1926,10 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 	};
 
 	const onZoomPointerMove = (event: PointerEvent): void => {
+		if (zoomKeyHeld !== (event.ctrlKey || event.metaKey)) {
+			// The key was pressed or released while the page did not have the keyboard.
+			updateZoomKey(!zoomKeyHeld);
+		}
 		if (!pan || event.pointerId !== pan.pointerId) {
 			return;
 		}
@@ -1632,6 +1959,7 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 
 	const onZoomBlur = (): void => {
 		spaceHeld = false;
+		updateZoomKey(false);
 		endPan();
 	};
 
@@ -1666,12 +1994,10 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 	];
 
 	const addZoomListeners = (): (() => void)[] => [
-		// Not passive: the page would otherwise zoom itself in.
-		listen<WheelEvent>(win, 'wheel', onZoomWheel, { capture: true, passive: false }),
 		listen<KeyboardEvent>(win, 'keydown', onZoomKeyDown, { capture: true }),
 		listen<KeyboardEvent>(win, 'keyup', onZoomKeyUp, { capture: true }),
 		listen<PointerEvent>(win, 'pointerdown', onZoomPointerDown, { capture: true }),
-		listen<PointerEvent>(win, 'pointermove', onZoomPointerMove, { capture: true }),
+		listen<PointerEvent>(win, 'pointermove', onZoomPointerMove, { capture: true, passive: true }),
 		listen<PointerEvent>(win, 'pointerup', onZoomPointerUp, { capture: true }),
 		listen<PointerEvent>(win, 'pointercancel', onZoomPointerUp, { capture: true }),
 		listen<FocusEvent>(win, 'blur', onZoomBlur, { passive: true }),
@@ -1685,7 +2011,7 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 		if (!visualViewport) {
 			return [];
 		}
-		return ['scroll', 'resize'].map(type => listen<Event>(visualViewport, type, onResize, { passive: true }));
+		return ['scroll', 'resize'].map(type => listen<Event>(visualViewport, type, onVisualViewportChange, { passive: true }));
 	};
 
 	const addInputListeners = (): (() => void)[] =>
@@ -1883,13 +2209,14 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 
 	/**
 	 * Computes the annotations of the elements in and around the viewport, in document px, then
-	 * hides the labels that would cover the label of a more important annotation.
+	 * hides the labels that would cover the label of a more important annotation. It stops every few
+	 * elements, for the caller to go on when the page is idle.
 	 */
-	const computeAnnotations = (): void => {
-		annotations = [];
+	const scanAnnotations = function* (): Generator<void, void, void> {
 		const doc = win.document;
 		const body = doc.body;
 		if (!state.measure || !body || state.categories.length === 0) {
+			annotations = [];
 			return;
 		}
 		const wantGap = state.categories.includes('gap');
@@ -1898,8 +2225,10 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 		const wantComponents = state.categories.includes('components');
 		const wantTypography = state.categories.includes('typography');
 		const size = getViewportSize();
-		const sx = win.scrollX;
-		const sy = win.scrollY;
+		const marginX = size.width * regionMargin;
+		const marginY = size.height * regionMargin;
+		let sx = win.scrollX;
+		let sy = win.scrollY;
 		const ng = wantComponents ? globals.ng : undefined;
 
 		const gaps: IOverlayAnnotation[] = [];
@@ -1967,11 +2296,17 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 		let element: Element | null = body.firstElementChild;
 		while (element && scanned < maxScannedElements && visited < maxVisitedElements) {
 			visited++;
+			if (visited % scanStep === 0) {
+				yield;
+				// The page may have scrolled in the meantime.
+				sx = win.scrollX;
+				sy = win.scrollY;
+			}
 			const current: Element = element;
 			const skipped = skippedTags.has(current.localName) || current === host;
 			if (!skipped) {
 				const rect = current.getBoundingClientRect();
-				if (rect.width >= 1 && rect.height >= 1 && rect.right > -annotationMargin && rect.bottom > -annotationMargin && rect.left < size.width + annotationMargin && rect.top < size.height + annotationMargin) {
+				if (rect.width >= 1 && rect.height >= 1 && rect.right > -marginX && rect.bottom > -marginY && rect.left < size.width + marginX && rect.top < size.height + marginY) {
 					scanned++;
 					const style = win.getComputedStyle(current);
 					const display = style.display;
@@ -2097,25 +2432,88 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 		annotations = ordered;
 	};
 
+	/** Goes on with the scan in progress while the page is idle, a few ms at a time. */
+	const continueScan = (): void => {
+		scanIdle = win.requestIdleCallback(deadline => {
+			scanIdle = 0;
+			const current = scan;
+			if (destroyed || !current) {
+				return;
+			}
+			const started = win.performance.now();
+			// A page that is never idle still gets its annotations, a little at a time.
+			const budget = deadline.didTimeout ? scanBudget / 2 : clamp(deadline.timeRemaining() - 1, 1, scanBudget);
+			let done: boolean;
+			try {
+				do {
+					done = current.next().done === true;
+				} while (!done && win.performance.now() - started < budget);
+			} catch {
+				// A failure of the overlay must never break the page.
+				done = true;
+			}
+			scanTime += win.performance.now() - started;
+			if (!done) {
+				continueScan();
+				return;
+			}
+			scan = undefined;
+			scanCost = scanTime;
+			// The page may have become shorter: the layers must not keep it long.
+			regionDirty = true;
+			annotationsDirty = true;
+			requestFrame();
+			if (scanAgain) {
+				requestScan();
+			}
+		}, { timeout: 100 });
+	};
+
+	const cancelScan = (): void => {
+		win.clearTimeout(scanTimer);
+		win.clearTimeout(innerScrollTimer);
+		if (scanIdle) {
+			win.cancelIdleCallback(scanIdle);
+		}
+		scanTimer = scanIdle = innerScrollTimer = 0;
+		scan = undefined;
+		scanAgain = false;
+	};
+
+	/** Scans the page now, dropping the scan in progress. */
+	const startScan = (): void => {
+		cancelScan();
+		if (destroyed || !state.measure) {
+			return;
+		}
+		observeMutations();
+		scan = scanAnnotations();
+		scanTime = 0;
+		continueScan();
+	};
+
+	/** Scans the page soon, but never so often that it takes more than about a tenth of the page's time. */
+	const requestScan = (): void => {
+		if (destroyed || !state.measure || scanTimer || innerScrollTimer) {
+			return;
+		}
+		if (scan) {
+			scanAgain = true;
+			return;
+		}
+		scanAgain = false;
+		scanTimer = win.setTimeout(startScan, clamp(scanCost * 10, minScanDelay, maxScanDelay));
+	};
+
 	// -- Drawing ------------------------------------------------------------------------------
 
-	const drawAnnotations = (ctx: CanvasRenderingContext2D, sx: number, sy: number): void => {
-		const visible = annotations.filter(annotation => annotation.x - sx < hostWidth && annotation.x + annotation.width - sx > 0 && annotation.y - sy < hostHeight && annotation.y + annotation.height - sy > 0);
-		const fills: readonly (readonly [IDesignOverlayDebugAnnotation['kind'], string])[] = [['margin', marginFill], ['padding', paddingFill], ['gap', gapFill]];
+	const drawAnnotations = (ctx: IOverlayPainter, sx: number, sy: number, view: IOverlayBox): void => {
+		const visible = annotations.filter(annotation => annotation.x - sx < view.right && annotation.x + annotation.width - sx > view.left && annotation.y - sy < view.bottom && annotation.y + annotation.height - sy > view.top);
+		const fills: readonly (readonly [IDesignOverlayDebugAnnotation['kind'], string])[] = [['margin', marginFill], ['padding', paddingFill], ['gap', gapFill], ['gap', 'url(#hatch)']];
 		for (const [kind, fill] of fills) {
-			ctx.fillStyle = fill;
 			for (const annotation of visible) {
 				if (annotation.kind === kind) {
-					fillBox(ctx, annotation.x - sx, annotation.y - sy, annotation.width, annotation.height);
-				}
-			}
-		}
-		const pattern = visible.some(annotation => annotation.kind === 'gap') ? getHatch(ctx) : undefined;
-		if (pattern) {
-			ctx.fillStyle = pattern;
-			for (const annotation of visible) {
-				if (annotation.kind === 'gap') {
-					fillBox(ctx, annotation.x - sx, annotation.y - sy, annotation.width, annotation.height);
+					fillBox(ctx, fill, annotation.x - sx, annotation.y - sy, annotation.width, annotation.height);
 				}
 			}
 		}
@@ -2126,63 +2524,72 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 				strokeBox(ctx, { left, top, right: left + annotation.width, bottom: top + annotation.height }, componentColor, componentDash);
 			}
 		}
-		for (const annotation of annotations) {
+		// Labels never cover each other: all the backgrounds of a color are one shape, then come the texts.
+		const labels = annotations.filter(annotation => {
 			const left = annotation.labelX - sx;
 			const top = annotation.labelY - sy;
-			if (annotation.labelVisible && left < hostWidth && left + annotation.labelWidth > 0 && top < hostHeight && top + pillHeight > 0) {
-				drawPill(ctx, annotation.label, left, top, kindColors[annotation.kind]);
+			return annotation.labelVisible && left < view.right && left + annotation.labelWidth > view.left && top < view.bottom && top + pillHeight > view.top;
+		});
+		for (const kind of Object.keys(kindColors) as IDesignOverlayDebugAnnotation['kind'][]) {
+			for (const annotation of labels) {
+				if (annotation.kind === kind) {
+					ctx.fill(kindColors[kind], pillPath(snap(annotation.labelX - sx), snap(annotation.labelY - sy), annotation.labelWidth));
+				}
 			}
+		}
+		for (const annotation of labels) {
+			ctx.text(annotation.label, snap(annotation.labelX - sx) + pillPadding, snap(annotation.labelY - sy) + pillHeight / 2 + 0.5);
 		}
 	};
 
-	const drawGuides = (ctx: CanvasRenderingContext2D, sx: number, sy: number): void => {
+	const drawGuides = (ctx: IOverlayPainter, sx: number, sy: number, view: IOverlayBox): void => {
 		const activeId = drag?.kind === 'guide' ? drag.id : hoverGuideId;
 		for (const guide of guides) {
 			const width = guide.id === activeId && !state.measure ? 2 : 1;
 			if (guide.axis === 'x') {
 				const x = guide.position - sx;
-				if (x >= -2 && x <= hostWidth + 2) {
-					strokeLine(ctx, x, 0, x, hostHeight, width, guideColor);
+				if (x >= view.left - 2 && x <= view.right + 2) {
+					strokeLine(ctx, x, view.top, x, view.bottom, width, guideColor);
 				}
 			} else {
 				const y = guide.position - sy;
-				if (y >= -2 && y <= hostHeight + 2) {
-					strokeLine(ctx, 0, y, hostWidth, y, width, guideColor);
+				if (y >= view.top - 2 && y <= view.bottom + 2) {
+					strokeLine(ctx, view.left, y, view.right, y, width, guideColor);
 				}
 			}
 		}
 	};
 
-	const drawDraft = (ctx: CanvasRenderingContext2D, sx: number, sy: number): void => {
+	const drawDraft = (ctx: IOverlayPainter, sx: number, sy: number, view: IOverlayBox): void => {
 		if (draftAxis === undefined || draftPosition === undefined) {
 			return;
 		}
 		const label = formatNumber(Math.round(draftPosition));
 		if (draftAxis === 'x') {
 			const x = draftPosition - sx;
-			strokeLine(ctx, x, 0, x, hostHeight, 1, guideColor);
-			drawPill(ctx, label, clamp(x + 4, 0, hostWidth - pillWidth(label)), 4, guideColor);
+			strokeLine(ctx, x, view.top, x, view.bottom, 1, guideColor);
+			drawPill(ctx, label, clamp(x + 4, 0, viewWidth - pillWidth(label)), 4, guideColor);
 		} else {
 			const y = draftPosition - sy;
-			strokeLine(ctx, 0, y, hostWidth, y, 1, guideColor);
-			drawPill(ctx, label, 4, clamp(y + 4, 0, hostHeight - pillHeight), guideColor);
+			strokeLine(ctx, view.left, y, view.right, y, 1, guideColor);
+			drawPill(ctx, label, 4, clamp(y + 4, 0, viewHeight - pillHeight), guideColor);
 		}
 	};
 
-	const drawMeasurements = (ctx: CanvasRenderingContext2D): void => {
+	const drawMeasurements = (ctx: IOverlayPainter, sx: number, sy: number): void => {
 		for (const measurement of measurements) {
 			const active = measurement.id === hoverMeasurementId || (drag?.kind === 'cross' && drag.id === measurement.id);
 			const label = drawMeasurement(ctx, measurement.axis, measurement.start, measurement.end, measurement.cross, active ? 2 : 1);
 			const buttonX = label.right + 4 + deleteRadius;
 			const buttonY = (label.top + label.bottom) / 2;
-			measurementHits.push({ id: measurement.id, label, buttonX, buttonY });
+			measurementHits.push({ id: measurement.id, label: { left: label.left + sx, top: label.top + sy, right: label.right + sx, bottom: label.bottom + sy }, buttonX: buttonX + sx, buttonY: buttonY + sy });
 			if (active && !drag) {
 				drawDeleteButton(ctx, buttonX, buttonY);
 			}
 		}
 	};
 
-	const drawCreateDrag = (ctx: CanvasRenderingContext2D, current: IOverlayCreateDrag): void => {
+	const drawCreateDrag = (ctx: IOverlayPainter, current: IOverlayCreateDrag): void => {
 		if (current.axis && current.start && current.end) {
 			drawMeasurement(ctx, current.axis, current.start, current.end, current.cross, 1);
 			if (current.endEdge) {
@@ -2193,7 +2600,7 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 		}
 	};
 
-	const drawHover = (ctx: CanvasRenderingContext2D): void => {
+	const drawHover = (ctx: IOverlayPainter): void => {
 		const target = hoverTarget;
 		if (!target || !target.isConnected || drag) {
 			return;
@@ -2213,20 +2620,20 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 		const size = formatSize(rect.width, rect.height);
 		const width = pillWidth(size);
 		let top = rect.bottom + 4;
-		if (top + pillHeight > hostHeight) {
+		if (top + pillHeight > viewHeight) {
 			top = rect.top - 4 - pillHeight;
 			if (top < 0) {
-				top = clamp(rect.bottom - pillHeight - 4, 0, hostHeight - pillHeight);
+				top = clamp(rect.bottom - pillHeight - 4, 0, viewHeight - pillHeight);
 			}
 		}
-		drawPill(ctx, size, clamp((rect.left + rect.right) / 2 - width / 2, 2, hostWidth - width - 2), top, measureColor);
+		drawPill(ctx, size, clamp((rect.left + rect.right) / 2 - width / 2, 2, viewWidth - width - 2), top, measureColor);
 		if (hoverEdge) {
 			drawEdge(ctx, hoverEdge);
 		}
 	};
 
 	/** The position of the guide under the pointer, next to the pointer. */
-	const drawGuideLabel = (ctx: CanvasRenderingContext2D, sx: number, sy: number): void => {
+	const drawGuideLabel = (ctx: IOverlayPainter, sx: number, sy: number): void => {
 		const guide = findGuide(drag?.kind === 'guide' ? drag.id : hoverGuideId);
 		if (!guide || !state.rulers || state.measure) {
 			return;
@@ -2234,76 +2641,78 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 		const label = formatNumber(guide.position);
 		const width = pillWidth(label);
 		if (guide.axis === 'x') {
-			drawPill(ctx, label, clamp(guide.position - sx + 6, 0, hostWidth - width), clamp(pointerY + 10, 0, hostHeight - pillHeight), guideColor);
+			drawPill(ctx, label, clamp(guide.position - sx + 6, 0, viewWidth - width), clamp(pointerY + 10, 0, viewHeight - pillHeight), guideColor);
 		} else {
-			drawPill(ctx, label, clamp(pointerX + 10, 0, hostWidth - width), clamp(guide.position - sy + 6, 0, hostHeight - pillHeight), guideColor);
+			drawPill(ctx, label, clamp(pointerX + 10, 0, viewWidth - width), clamp(guide.position - sy + 6, 0, viewHeight - pillHeight), guideColor);
 		}
 	};
 
 	const draw = (): void => {
-		if (!hostNeeded()) {
+		if (!layersNeeded()) {
 			removeHost();
 			return;
 		}
-		const surface = canvas;
-		if (!ensureHost() || !surface || !context) {
+		if (!ensureHost() || !host || !annotationPainter || !pointerPainter) {
 			return;
 		}
-		const ctx = context;
-		ctx.setTransform(1, 0, 0, 1, 0, 0);
-		ctx.clearRect(0, 0, surface.width, surface.height);
-		ctx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
-		ctx.font = labelFont;
-		ctx.textAlign = 'left';
-		ctx.textBaseline = 'middle';
+		const nextResolution = (win.devicePixelRatio || 1) * visualScale();
+		if (nextResolution !== resolution) {
+			resolution = nextResolution;
+			annotationsDirty = true;
+		}
+		if (regionDirty || !regionCoversViewport()) {
+			regionDirty = false;
+			placeRegion(host);
+			annotationsDirty = true;
+		}
+		const area = region;
+		if (!area) {
+			return;
+		}
+		const size = getViewportSize();
+		viewWidth = size.width;
+		viewHeight = size.height;
 		const sx = win.scrollX;
 		const sy = win.scrollY;
+		/** What the layers cover, in client px. */
+		const view: IOverlayBox = { left: area.left - sx, top: area.top - sy, right: area.right - sx, bottom: area.bottom - sy };
+		if (annotationsDirty) {
+			annotationsDirty = false;
+			annotationPainter.begin(sx, sy);
+			if (state.measure) {
+				drawAnnotations(annotationPainter, sx, sy, view);
+			}
+			annotationPainter.end();
+			if (!innerScrollTimer) {
+				annotationRoot?.style.setProperty('visibility', 'visible');
+			}
+		}
+		const ctx = pointerPainter;
+		ctx.begin(sx, sy);
 		measurementHits = [];
-		if (state.measure) {
-			drawAnnotations(ctx, sx, sy);
-		}
 		if (state.rulers) {
-			drawGuides(ctx, sx, sy);
+			drawGuides(ctx, sx, sy, view);
 		}
-		drawDraft(ctx, sx, sy);
+		drawDraft(ctx, sx, sy, view);
 		if (state.measure) {
-			drawMeasurements(ctx);
+			drawMeasurements(ctx, sx, sy);
 			if (drag?.kind === 'create') {
 				drawCreateDrag(ctx, drag);
 			}
 			drawHover(ctx);
 		}
 		drawGuideLabel(ctx, sx, sy);
+		ctx.end();
 	};
 
 	// -- Frames -------------------------------------------------------------------------------
 
 	const runFrame = (): void => {
-		if (viewportDirty) {
-			viewportDirty = false;
-			if (state.reportViewport) {
-				const viewport = readViewport();
-				const serialized = JSON.stringify(viewport);
-				if (serialized !== lastViewport) {
-					lastViewport = serialized;
-					notify({ type: 'viewport', viewport });
-				}
-			}
-		}
-		if (annotationsDirty) {
-			annotationsDirty = false;
-			if (state.measure) {
-				computeAnnotations();
-			}
-		}
-		if (hoverDirty) {
-			hoverDirty = false;
-			updatePointerState();
-		}
+		updatePointerState();
 		draw();
 	};
 
-	/** Everything is drawn and reported once per frame at most. */
+	/** Everything is drawn once per frame at most, and only when something changed. */
 	const requestFrame = (): void => {
 		if (destroyed || frameHandle) {
 			return;
@@ -2328,15 +2737,17 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 		if (destroyed) {
 			return;
 		}
-		const needHost = hostNeeded();
+		const needLayers = layersNeeded();
 		setListeners('pointer', state.measure || guidesInteractive() || draftAxis !== undefined || drag !== undefined, addPointerListeners);
 		setListeners('block', state.measure, addBlockingListeners);
-		setListeners('layout', needHost || state.reportViewport, addLayoutListeners);
-		setListeners('input', state.reportViewport, addInputListeners);
-		setListeners('visualViewport', state.reportViewport, addVisualViewportListeners);
+		setListeners('layout', needLayers || state.reportViewport, addLayoutListeners);
+		setListeners('input', state.reportViewport && scrolledByWorkbench, addInputListeners);
+		setListeners('visualViewport', needLayers || state.reportViewport, addVisualViewportListeners);
 		setListeners('zoom', state.zoom, addZoomListeners);
+		updateZoomKey(zoomKeyHeld);
 		if (!state.zoom) {
 			spaceHeld = false;
+			pendingZoom = undefined;
 			endPan();
 		}
 
@@ -2348,20 +2759,22 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 					// A failure of the overlay must never break the page.
 				}
 			});
-			mutationObserver.observe(win.document, { subtree: true, childList: true, attributes: true, characterData: true });
+			startScan();
 		} else if (!state.measure && mutationObserver) {
 			mutationObserver.disconnect();
 			mutationObserver = undefined;
-			win.clearTimeout(mutationTimer);
-			mutationTimer = 0;
+			cancelScan();
 		}
 
 		const root = win.document.documentElement;
 		if (state.reportViewport && !resizeObserver && root) {
 			// The document grows and shrinks without scrolling, e.g. while content loads.
 			resizeObserver = new win.ResizeObserver(() => {
-				viewportDirty = true;
-				requestFrame();
+				try {
+					onResize();
+				} catch {
+					// A failure of the overlay must never break the page.
+				}
 			});
 			resizeObserver.observe(root);
 		} else if (!state.reportViewport && resizeObserver) {
@@ -2369,21 +2782,20 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 			resizeObserver = undefined;
 		}
 
-		if (needHost && !intervalHandle) {
-			intervalHandle = win.setInterval(onInterval, 1000);
-		} else if (!needHost && intervalHandle) {
+		const needInterval = needLayers || !!state.cover;
+		if (needInterval && !intervalHandle) {
+			intervalHandle = win.setInterval(onInterval, 2000);
+		} else if (!needInterval && intervalHandle) {
 			win.clearInterval(intervalHandle);
 			intervalHandle = 0;
 		}
 
-		if (needHost) {
-			ensureHost();
+		updateCover();
+		updateCursor();
+		if (needLayers) {
+			requestFrame();
 		} else {
 			removeHost();
-		}
-		updateCursor();
-		if (needHost || host) {
-			requestFrame();
 		}
 	};
 
@@ -2408,7 +2820,7 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 				foreground: typeof rawCover.foreground === 'string' ? rawCover.foreground : '#CCCCCC',
 			};
 		}
-		return { rulers: input.rulers === true, guides: guideList, measure: input.measure === true, categories, cover, reportViewport: input.reportViewport === true, zoom: input.zoom === true };
+		return { rulers: input.rulers === true, guides: guideList, measure: input.measure === true, categories, cover, reportViewport: input.reportViewport === true, zoom: input.zoom === true, inputScale: typeof input.inputScale === 'number' && input.inputScale > 0 ? input.inputScale : 1 };
 	};
 
 	/** Applies a whole state, as sent by the workbench or changed locally. */
@@ -2433,19 +2845,18 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 			}
 			clearMeasureHover();
 			annotations = [];
+			annotationsDirty = true;
 			sendFocus(undefined);
 		}
-		if (next.measure && (!previous.measure || previous.categories.join() !== next.categories.join())) {
-			annotationsDirty = true;
-		}
 		if (next.reportViewport && !previous.reportViewport) {
-			reportViewportNow();
+			viewportSizes = undefined;
+			lastViewport = '';
+			reportViewport();
 		}
-		if (previous.cover !== next.cover) {
-			updateCover();
-		}
-		hoverDirty = true;
 		syncFeatures();
+		if (previous.measure && next.measure && previous.categories.join() !== next.categories.join()) {
+			startScan();
+		}
 	};
 
 	const allowHost = (): void => {
@@ -2477,8 +2888,15 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 		removeClickSwallow?.();
 		win.clearTimeout(loadTimer);
 		win.clearTimeout(fallbackTimer);
-		win.clearTimeout(mutationTimer);
+		win.clearTimeout(settleTimer);
 		win.clearInterval(intervalHandle);
+		cancelScan();
+		if (pinch) {
+			win.clearTimeout(pinch.timer);
+			pinch = undefined;
+		}
+		win.clearTimeout(snapTimer);
+		pendingZoom = undefined;
 		if (frameHandle) {
 			win.cancelAnimationFrame(frameHandle);
 			frameHandle = 0;
@@ -2493,12 +2911,15 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 		panShield = undefined;
 		pan = undefined;
 		spaceHeld = false;
-		canvas = undefined;
-		context = undefined;
+		annotationPainter = undefined;
+		pointerPainter = undefined;
+		annotationRoot = undefined;
+		region = undefined;
+		coverElement?.remove();
 		coverElement = undefined;
+		coverPanel = undefined;
 		coverTitle = undefined;
 		coverDetail = undefined;
-		hatch = undefined;
 		measurements = [];
 		annotations = [];
 		guides = [];
@@ -2545,20 +2966,21 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 			syncFeatures();
 		}),
 		commitDraftGuide: () => guard(commitDraft),
-		setPinching: value => guard(() => {
-			pinching = value === true;
-		}),
+		setPinching: factor => guard(() => setPinch(typeof factor === 'number' && Number.isFinite(factor) && factor > 0 ? factor : undefined)),
 		clearMeasurements: () => guard(() => {
 			measurements = [];
 			hoverMeasurementId = undefined;
 			if (drag?.kind === 'cross') {
 				drag = undefined;
 			}
-			hoverDirty = true;
 			syncFeatures();
 		}),
 		scrollTo: (x, y) => guard(() => {
 			if (Number.isFinite(x) && Number.isFinite(y)) {
+				if (!scrolledByWorkbench) {
+					scrolledByWorkbench = true;
+					syncFeatures();
+				}
 				programmaticUntil = win.performance.now() + 300;
 				win.scrollTo({ left: x, top: y, behavior: 'instant' });
 			}
@@ -2580,10 +3002,13 @@ export function designOverlayMain(config: IDesignOverlayScriptConfig): void {
 		debugSnapshot: (): IDesignOverlayDebugSnapshot => {
 			try {
 				if (state.measure && !destroyed) {
-					computeAnnotations();
+					const steps = scanAnnotations();
+					while (!steps.next().done) {
+						// All at once: tests want the result now.
+					}
 				}
 				return {
-					hostAttached: !!host && host.isConnected,
+					hostAttached: !!host?.isConnected || !!coverElement?.isConnected,
 					annotations: annotations.map(annotation => ({
 						kind: annotation.kind,
 						rect: { x: annotation.x, y: annotation.y, width: annotation.width, height: annotation.height },

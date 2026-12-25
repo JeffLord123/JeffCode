@@ -1,0 +1,6 @@
+{
+	"displayName": "Local Agents",
+	"description": "Runs coding agents on the models installed in LM Studio, on this computer.",
+	"command.start": "Start Local Agent...",
+	"config.contextLength": "How much a local agent can keep in mind, in tokens. A larger value lets it work longer on bigger projects, but takes more graphics memory and makes it slower. Models that support less use their own maximum."
+}

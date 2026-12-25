@@ -1,0 +1,89 @@
+/*---------------------------------------------------------------------------------------------
+ *  Copyright (c) JeffCode contributors. All rights reserved.
+ *  Licensed under the MIT License. See License.txt in the project root for license information.
+ *--------------------------------------------------------------------------------------------*/
+
+import { randomBytes } from 'crypto';
+import * as http from 'http';
+import { AddressInfo } from 'net';
+import { pipeline } from 'stream';
+import { adaptMessages, IMessage } from './messages';
+
+const host = '127.0.0.1';
+
+/**
+ * Stands between the agents of this window and LM Studio, for this computer only, to send it
+ * sessions that every model accepts; see {@link adaptMessages}. Answers go through untouched.
+ */
+export class AdapterServer {
+
+	/** Only the agents started here know it. */
+	readonly token = randomBytes(24).toString('hex');
+
+	private _server: http.Server | undefined;
+	private _url: Promise<string> | undefined;
+
+	constructor(private readonly _target: string) { }
+
+	/** Starts the server the first time, and returns its address. */
+	start(): Promise<string> {
+		this._url ??= new Promise<string>((resolve, reject) => {
+			const server = this._server = http.createServer((request, response) => this._handle(request, response));
+			// A model can think for minutes before its first word.
+			server.requestTimeout = 0;
+			server.once('error', error => {
+				this._url = undefined;
+				reject(error);
+			});
+			server.listen(0, host, () => resolve(`http://${host}:${(server.address() as AddressInfo).port}`));
+		});
+		return this._url;
+	}
+
+	dispose(): void {
+		this._server?.close();
+		this._server?.closeAllConnections();
+	}
+
+	private _handle(request: http.IncomingMessage, response: http.ServerResponse): void {
+		if (request.headers.authorization !== `Bearer ${this.token}`) {
+			response.writeHead(401).end();
+			return;
+		}
+		const chunks: Buffer[] = [];
+		request.on('data', chunk => chunks.push(chunk));
+		request.on('error', () => response.destroy());
+		request.on('end', () => this._forward(request, adaptBody(Buffer.concat(chunks)), response));
+	}
+
+	private _forward(request: http.IncomingMessage, body: Buffer, response: http.ServerResponse): void {
+		const headers = { ...request.headers, 'content-length': String(body.length) };
+		delete headers.host;
+		delete headers.authorization;
+		delete headers['transfer-encoding'];
+		const forwarded = http.request(new URL(request.url ?? '/', this._target), { method: request.method, headers }, answer => {
+			response.writeHead(answer.statusCode ?? 502, answer.headers);
+			pipeline(answer, response, () => { /* Either side stopped: the other one is closed too. */ });
+		});
+		forwarded.on('error', error => {
+			if (response.headersSent) {
+				response.destroy();
+				return;
+			}
+			response.writeHead(502, { 'content-type': 'application/json' });
+			response.end(JSON.stringify({ type: 'error', error: { type: 'api_error', message: `LM Studio does not answer: ${error.message}` } }));
+		});
+		// Interrupting the agent must also stop the model.
+		response.on('close', () => forwarded.destroy());
+		forwarded.end(body);
+	}
+}
+
+function adaptBody(body: Buffer): Buffer {
+	try {
+		const content = JSON.parse(body.toString('utf8')) as { messages?: readonly IMessage[] };
+		return Array.isArray(content.messages) ? Buffer.from(JSON.stringify({ ...content, messages: adaptMessages(content.messages) })) : body;
+	} catch {
+		return body; // Not a session: LM Studio answers what it wants to it.
+	}
+}
