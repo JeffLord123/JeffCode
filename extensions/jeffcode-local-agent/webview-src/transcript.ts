@@ -109,7 +109,10 @@ export class Transcript {
 		if (item.kind === 'user') {
 			if (!known) {
 				this._following = true;
+				const previous = this._turns.at(-1);
 				const turn = this._addTurn(item);
+				// The activity may have started before this message was shown: it is not the one of the previous turn.
+				this._renderSummary(previous);
 				this._rows.set(item.id, { item, element: turn.question });
 				this._render(item, turn.question);
 				this._measureQuestions();
