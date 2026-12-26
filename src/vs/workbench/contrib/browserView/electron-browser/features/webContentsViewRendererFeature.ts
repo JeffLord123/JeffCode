@@ -5,6 +5,7 @@
 
 import { getZoomFactor } from '../../../../../base/browser/browser.js';
 import { IInstantiationService } from '../../../../../platform/instantiation/common/instantiation.js';
+import { floorToScreenPixel } from '../../common/browserEmulationLayout.js';
 import { IBrowserViewModel } from '../../common/browserView.js';
 import { BrowserEditor, BrowserEditorContribution, BrowserWidgetLocation, IBrowserEditorWidget, IContainerLayout, IContainerLayoutOverride } from '../browserEditor.js';
 import { WebContentsViewHost } from '../webContentsViewHost.js';
@@ -33,7 +34,7 @@ class WebContentsViewRendererFeature extends BrowserEditorContribution {
 			padding: { top: 3, right: 3, bottom: 3, left: 3 },
 			compute: (current, pane): IContainerLayout => {
 				const zoomFactor = getZoomFactor(this.editor.window);
-				const snap = (value: number) => Math.floor(value * zoomFactor) / zoomFactor;
+				const snap = (value: number) => floorToScreenPixel(value, zoomFactor);
 				const absoluteLeft = pane.originX + (current.left ?? 0);
 				const absoluteTop = pane.originY + (current.top ?? 0);
 				return {

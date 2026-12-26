@@ -57,3 +57,24 @@ export function computeResizeStep(delta: number, ratio: number): number {
 	const distance = Math.abs(delta);
 	return Math.sign(delta) * (Math.min(distance, preciseMove) + Math.max(0, distance - preciseMove) * Math.max(1, ratio));
 }
+
+/** Browsers round the sizes of elements down to 1/64 px. */
+const layoutPrecision = 1 / 64;
+
+/**
+ * What the size of an element lost to the rounding of the browser. In a zoomed window, sizes are
+ * fractions of CSS px, and this loss is enough to make a page one px smaller than its room.
+ *
+ * @param size Size given to the element, in CSS px.
+ * @param measured Size of the element once laid out, in CSS px.
+ */
+export function getLostPrecision(size: number | undefined, measured: number | undefined): number {
+	const lost = (size ?? 0) - (measured ?? 0);
+	return lost > 0 && lost <= layoutPrecision ? lost : 0;
+}
+
+/** The largest size in whole screen px within `value`, both in CSS px of a window zoomed by `zoomFactor`. */
+export function floorToScreenPixel(value: number, zoomFactor: number): number {
+	// The margin keeps errors of floating point from costing a px
+	return Math.floor(value * zoomFactor + 0.001) / zoomFactor;
+}

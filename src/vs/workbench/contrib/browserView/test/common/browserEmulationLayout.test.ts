@@ -5,7 +5,7 @@
 
 import assert from 'assert';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
-import { computeEmulatedPageLayout, computeResizeStep } from '../../common/browserEmulationLayout.js';
+import { computeEmulatedPageLayout, computeResizeStep, floorToScreenPixel, getLostPrecision } from '../../common/browserEmulationLayout.js';
 
 suite('browserEmulationLayout', () => {
 	ensureNoDisposablesAreLeakedInTestSuite();
@@ -44,5 +44,22 @@ suite('browserEmulationLayout', () => {
 
 	test('resizes by one px when moved slowly, and follows the pointer when moved fast', () => {
 		assert.deepStrictEqual([0, 1, -1, 2, -2, 12, -12].map(delta => computeResizeStep(delta, 2.5)), [0, 1, -1, 2, -2, 27, -27]);
+	});
+
+	test('reaches every whole size when a panel of a zoomed window is resized by one screen px at a time', () => {
+		const missed = [1, 1.2, 1.44, 1.728, 2.0736].flatMap(zoom => {
+			const widths = Array.from({ length: 1000 }, (_, i) => {
+				const size = 600.4 + i / zoom;
+				// What the browser measures: screen px, rounded down to 1/64
+				const measured = Math.floor(size * zoom * 64) / 64 / zoom;
+				return Math.round(floorToScreenPixel(measured + getLostPrecision(size, measured) - 6, zoom) * zoom);
+			});
+			return widths.filter((width, i) => i > 0 && width !== widths[i - 1] + 1);
+		});
+		assert.deepStrictEqual(missed, []);
+	});
+
+	test('does not take a real difference of size for a rounding', () => {
+		assert.deepStrictEqual([getLostPrecision(100, 99), getLostPrecision(100, 100.01), getLostPrecision(undefined, 100), getLostPrecision(100, undefined)], [0, 0, 0, 0]);
 	});
 });

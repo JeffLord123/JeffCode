@@ -23,6 +23,7 @@ class TestSession extends Disposable implements ICDPConnection {
 	activeEventSubscriptions = 0;
 	readonly evaluation = new DeferredPromise<{ result: { value: string } }>();
 	evaluationRequested = false;
+	readonly commands: string[] = [];
 
 	readonly onEvent: Event<CDPEvent> = (listener, thisArgs) => {
 		const subscription = this.events.event(listener, thisArgs);
@@ -38,6 +39,7 @@ class TestSession extends Disposable implements ICDPConnection {
 	}
 
 	async sendCommand(method: string): Promise<unknown> {
+		this.commands.push(method);
 		if (method === 'Runtime.evaluate') {
 			this.evaluationRequested = true;
 			return this.evaluation.p;
@@ -74,7 +76,7 @@ suite('BrowserViewInspector', () => {
 			override get webContents(): Electron.WebContents { return webContents as Electron.WebContents; }
 		};
 		const inspector = disposables.add(new BrowserViewInspector(browser));
-		return { inspector, main, child, targets };
+		return { inspector, main, child, targets, webContents };
 	}
 
 	test('releases a closed child session without removing the main session listener', async () => {
@@ -102,6 +104,20 @@ suite('BrowserViewInspector', () => {
 
 		// eslint-disable-next-line local/code-no-bracket-notation-for-identifiers -- Inspect retained sessions without exposing test-only API.
 		assert.strictEqual(inspector['_registry']['_pendingSessions'].size, 0);
+	});
+
+	test('leaves the Runtime domain disabled, which slows pages down, once the contexts are listed', async () => {
+		const { main, webContents } = createInspector();
+		await new Promise<void>(resolve => setImmediate(resolve));
+		const attached = main.commands.splice(0);
+		const senderFrame = { postMessage: () => { } };
+		webContents.emit('ipc-message', { senderFrame }, 'vscode:browserView:preloadReady', 'first');
+		webContents.emit('ipc-message', { senderFrame }, 'vscode:browserView:preloadReady', 'second');
+		await new Promise<void>(resolve => setImmediate(resolve));
+		assert.deepStrictEqual({ attached, frames: main.commands }, {
+			attached: ['Page.enable', 'Runtime.enable', 'Runtime.disable'],
+			frames: ['Runtime.enable', 'Runtime.disable', 'Runtime.enable', 'Runtime.disable']
+		});
 	});
 
 	test('removes close listeners from live sessions when the inspector is disposed', async () => {

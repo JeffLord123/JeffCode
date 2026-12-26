@@ -3,6 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import { getZoomFactor } from '../../browser.js';
 import { $, addDisposableListener, append, getWindow, scheduleAtNextAnimationFrame } from '../../dom.js';
 import { DomEmitter } from '../../event.js';
 import { ISashEvent as IBaseSashEvent, Orientation, Sash, SashState } from '../sash/sash.js';
@@ -877,12 +878,15 @@ export class SplitView<TLayoutContext = undefined, TView extends IView<TLayoutCo
 				}
 			}
 
+			// JeffCode: whole screen px, as sashes move by, rather than whole CSS px, which are larger in a zoomed window
+			const zoomFactor = getZoomFactor(getWindow(this.el));
+
 			for (let i = 0; i < this.viewItems.length; i++) {
 				const item = this.viewItems[i];
 				const proportion = this.proportions[i];
 
 				if (typeof proportion === 'number' && total > 0) {
-					item.size = clamp(Math.round(proportion * size / total), item.minimumSize, item.maximumSize);
+					item.size = clamp(Math.round(proportion * size / total * zoomFactor) / zoomFactor, item.minimumSize, item.maximumSize);
 				}
 			}
 		}

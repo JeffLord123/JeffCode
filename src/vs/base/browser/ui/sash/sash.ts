@@ -3,6 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import { getZoomFactor } from '../../browser.js';
 import { $, addDisposableListener, append, EventHelper, EventLike, getWindow, isHTMLElement } from '../../dom.js';
 import { createStyleSheet } from '../../domStylesheets.js';
 import { DomEmitter } from '../../event.js';
@@ -161,6 +162,9 @@ export function setGlobalHoverDelay(size: number): void {
 interface PointerEvent extends EventLike {
 	readonly pageX: number;
 	readonly pageY: number;
+	/** Position on the screen, in screen px whatever the zoom of the window. Missing on touch gestures. */
+	readonly screenX?: number;
+	readonly screenY?: number;
 	readonly altKey: boolean;
 	readonly target: EventTarget | null;
 	readonly initialTarget?: EventTarget | undefined;
@@ -585,9 +589,20 @@ export class Sash extends Disposable {
 			this.onDidEnablementChange.event(updateStyle, null, disposables);
 		}
 
+		// JeffCode: `pageX` and `pageY` are whole CSS px. In a zoomed window, one is more than one screen
+		// px, so some sizes could never be reached: follow the pointer by screen px instead.
+		const { screenX: startScreenX, screenY: startScreenY } = event;
+		const zoomFactor = getZoomFactor(getWindow(this.el));
+		const follow = (start: number, startScreen: number | undefined, page: number, screen: number | undefined) =>
+			zoomFactor !== 1 && startScreen !== undefined && screen !== undefined ? start + (screen - startScreen) / zoomFactor : page;
+
 		const onPointerMove = (e: PointerEvent) => {
 			EventHelper.stop(e, false);
-			const event: ISashEvent = { startX, currentX: e.pageX, startY, currentY: e.pageY, altKey };
+			const event: ISashEvent = {
+				startX, currentX: follow(startX, startScreenX, e.pageX, e.screenX),
+				startY, currentY: follow(startY, startScreenY, e.pageY, e.screenY),
+				altKey
+			};
 
 			this._onDidChange.fire(event);
 		};

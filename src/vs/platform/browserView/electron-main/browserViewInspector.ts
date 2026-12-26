@@ -103,6 +103,9 @@ export class BrowserViewInspector extends Disposable {
 	private readonly _registry = this._register(new FrameInspectorRegistry());
 	private readonly _sessionListeners = this._register(new DisposableMap<ICDPConnection, DisposableStore>());
 
+	/** Sessions whose contexts are being listed, and whether they must be listed again afterwards. */
+	private readonly _listings = new Map<ICDPConnection, boolean>();
+
 	constructor(private readonly browser: BrowserView) {
 		super();
 
@@ -115,6 +118,7 @@ export class BrowserViewInspector extends Disposable {
 		const onNavigated = () => {
 			this._activeSelection.clear();
 			this._activeAreaSelection.clear();
+			this._registry.disposeGoneFrames();
 		};
 		webContents.on('did-navigate', onNavigated);
 		this._register({ dispose: () => webContents.removeListener('did-navigate', onNavigated) });
@@ -136,6 +140,7 @@ export class BrowserViewInspector extends Disposable {
 				senderFrame.postMessage('vscode:browserView:setLocalizedStrings', localizedStrings);
 
 				this._registry.notifyFrameReady(senderFrame, frameToken);
+				this._discoverContexts();
 
 				// If area selection was activated before the main-frame preload
 				// finished wiring up its IPC listeners (e.g. right after a
@@ -212,6 +217,9 @@ export class BrowserViewInspector extends Disposable {
 
 				const frameId = context.auxData.frameId;
 				const uniqueContextId = context.uniqueId;
+				if (this._registry.isAdopted(frameId, uniqueContextId)) {
+					return;
+				}
 
 				// Probe for the preload token in this context
 				try {
@@ -235,9 +243,6 @@ export class BrowserViewInspector extends Disposable {
 				if (frameId) {
 					this._registry.disposeByFrameId(frameId);
 				}
-			} else if (event.method === 'Runtime.executionContextsCleared') {
-				// Navigation cleared all contexts — dispose inspectors owned by this session
-				this._registry.disposeBySession(session);
 			}
 		}));
 
@@ -246,9 +251,43 @@ export class BrowserViewInspector extends Disposable {
 			this._registry.disposeBySession(session);
 		}));
 
-		// Enable Runtime + Page to start receiving context and frame events
-		session.sendCommand('Runtime.enable').catch(() => { });
+		// Enable Page to start receiving frame events
 		session.sendCommand('Page.enable').catch(() => { });
+		void this._listContexts(session);
+	}
+
+	/** Lists the execution contexts of every session: a frame may belong to any of them. */
+	private _discoverContexts(): void {
+		for (const session of this._sessionListeners.keys()) {
+			void this._listContexts(session);
+		}
+	}
+
+	/**
+	 * JeffCode: lists the execution contexts of a session, which {@link _watchSession} then matches with
+	 * their frame. Called when a session or a frame appears, the only times there is a new one.
+	 *
+	 * The Runtime domain is only enabled for the time of the listing. While it is enabled, V8 records
+	 * up to 200 stack frames for every `Error` a page creates, which makes them up to 25 times slower.
+	 * Development builds of React create up to 10,000 per second, so pages froze about once a second.
+	 */
+	private async _listContexts(session: ICDPConnection): Promise<void> {
+		if (this._listings.has(session)) {
+			this._listings.set(session, true);
+			return;
+		}
+		try {
+			do {
+				this._listings.set(session, false);
+				// The contexts that exist are reported before the command returns.
+				await session.sendCommand('Runtime.enable');
+				await session.sendCommand('Runtime.disable');
+			} while (this._listings.get(session) && this._sessionListeners.has(session));
+		} catch {
+			// The session may be closed by now — ignore.
+		} finally {
+			this._listings.delete(session);
+		}
 	}
 
 	/**
@@ -508,6 +547,8 @@ export class BrowserViewInspector extends Disposable {
 			try {
 				const childFrameId = childInspector.frameId;
 
+				await parentInspector.enableDomains();
+
 				// Ask the parent session for the iframe element that owns this frame
 				const frameOwner = await parentInspector.connection.sendCommand('DOM.getFrameOwner', {
 					frameId: childFrameId,
@@ -612,6 +653,20 @@ class FrameInspectorRegistry extends Disposable {
 		}
 	}
 
+	/** Whether the given execution context already has its inspector. */
+	isAdopted(frameId: string, uniqueContextId: string): boolean {
+		return this._byFrameId.get(frameId)?.uniqueContextId === uniqueContextId;
+	}
+
+	/** Dispose the inspectors of the frames that a navigation removed. */
+	disposeGoneFrames(): void {
+		for (const inspector of [...this._all]) {
+			if (inspector.frame.isDestroyed() || inspector.frame.detached) {
+				inspector.dispose();
+			}
+		}
+	}
+
 	/** Dispose the inspector owning the given CDP frameId, if any. Also cleans pending entries. */
 	disposeByFrameId(frameId: string): void {
 		this._byFrameId.get(frameId)?.dispose();
@@ -654,6 +709,10 @@ class FrameInspectorRegistry extends Disposable {
 		if (frame.detached || frame.isDestroyed()) {
 			return;
 		}
+
+		// The frame navigated: its previous context is gone
+		this._byFrame.get(frame)?.dispose();
+		this._byFrameId.get(frameId)?.dispose();
 
 		const inspector = new BrowserViewFrameInspector(session, frame, uniqueContextId, frameId);
 

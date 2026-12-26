@@ -120,6 +120,7 @@ export class BrowserViewFrameInspector extends Disposable {
 	readonly onDidStopPicking: Event<void> = this._onDidStopPicking.event;
 
 	private _isPaused = false;
+	private _domainsEnabled: Promise<void> | undefined;
 	private readonly _activeInspection = this._register(new MutableDisposable<IActiveInspection>());
 
 	/** Whether this frame's JavaScript execution is currently paused by the debugger. */
@@ -134,13 +135,13 @@ export class BrowserViewFrameInspector extends Disposable {
 	/**
 	 * @param connection The CDP session that owns this frame's target.
 	 * @param frame The Electron WebFrameMain for this frame.
-	 * @param _uniqueContextId The unique execution context ID for Runtime calls in this frame.
+	 * @param uniqueContextId The unique execution context ID for Runtime calls in this frame.
 	 * @param _frameId The CDP frame ID for this frame.
 	 */
 	constructor(
 		readonly connection: ICDPConnection,
 		readonly frame: Electron.WebFrameMain,
-		private readonly _uniqueContextId: string,
+		readonly uniqueContextId: string,
 		private readonly _frameId: string,
 	) {
 		super();
@@ -216,16 +217,19 @@ export class BrowserViewFrameInspector extends Disposable {
 		};
 		frame.ipc.on('vscode:browserView:elementPickStopped', onPickStopped);
 		this._register({ dispose: () => frame.ipc.removeListener('vscode:browserView:elementPickStopped', onPickStopped) });
-
-		this._enableDomains().catch(() => { });
 	}
 
-	private async _enableDomains(): Promise<void> {
-		await this.connection.sendCommand('DOM.enable');
-		await this.connection.sendCommand('Overlay.enable');
-		await this.connection.sendCommand('CSS.enable');
-		await this.connection.sendCommand('Runtime.enable');
-		await this.connection.sendCommand('Page.enable');
+	/**
+	 * JeffCode: enables what reading elements needs, the first time an element is inspected rather than
+	 * on every page, so that a page nobody inspects runs as fast as in a browser. Never enable the
+	 * Runtime domain here, see `BrowserViewInspector`.
+	 */
+	enableDomains(): Promise<void> {
+		this._domainsEnabled ??= (async () => {
+			await this.connection.sendCommand('DOM.enable');
+			await this.connection.sendCommand('CSS.enable');
+		})().catch(() => { this._domainsEnabled = undefined; });
+		return this._domainsEnabled;
 	}
 
 	override dispose() {
@@ -260,6 +264,8 @@ export class BrowserViewFrameInspector extends Disposable {
 
 		await this._stopInspection();
 		if (mode === 'cdp') {
+			await this.enableDomains();
+			await this.connection.sendCommand('Overlay.enable');
 			await this.connection.sendCommand('Overlay.setInspectMode', {
 				mode: 'searchForNode',
 				highlightConfig: inspectHighlightConfig,
@@ -274,6 +280,7 @@ export class BrowserViewFrameInspector extends Disposable {
 						highlightConfig: { showInfo: false, showStyles: false }
 					});
 					await this.connection.sendCommand('Overlay.hideHighlight');
+					await this.connection.sendCommand('Overlay.disable');
 				} catch {
 					// Best effort.
 				}
@@ -334,7 +341,7 @@ export class BrowserViewFrameInspector extends Disposable {
 		const { result } = await this.connection.sendCommand('Runtime.evaluate', {
 			expression: `window.__vscode_helpers?.getElement(${JSON.stringify(elementId)})`,
 			returnByValue: false,
-			uniqueContextId: this._uniqueContextId,
+			uniqueContextId: this.uniqueContextId,
 		}) as { result: { objectId?: string } };
 
 		if (!result?.objectId) {
@@ -356,6 +363,7 @@ export class BrowserViewFrameInspector extends Disposable {
 	 * Extract full element data from a CDP node reference.
 	 */
 	async extractNodeData(id: { backendNodeId?: number; objectId?: string }): Promise<IElementData> {
+		await this.enableDomains();
 		const data = await extractNodeData(this.connection, id);
 		return { ...data, url: this.frame.url };
 	}

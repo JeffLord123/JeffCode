@@ -16,6 +16,7 @@ import { BrowserEditorInput } from '../common/browserEditorInput.js';
 import { ThemeIcon } from '../../../../base/common/themables.js';
 import { URI } from '../../../../base/common/uri.js';
 import { IQuickInputButton } from '../../../../platform/quickinput/common/quickInput.js';
+import { getLostPrecision } from '../common/browserEmulationLayout.js';
 import { IBrowserViewModel } from '../../browserView/common/browserView.js';
 import { IThemeService } from '../../../../platform/theme/common/themeService.js';
 import { ITelemetryService } from '../../../../platform/telemetry/common/telemetry.js';
@@ -442,6 +443,9 @@ export class BrowserEditor extends EditorPane {
 	private readonly _inputDisposables = this._register(new DisposableStore());
 	private _currentPadding: { top: number; right: number; bottom: number; left: number } = { top: 0, right: 0, bottom: 0, left: 0 };
 
+	/** Size given to the editor, that its elements have rounded to 1/64 px. */
+	private _dimension: Dimension | undefined;
+
 	override get input(): BrowserEditorInput | undefined { return super.input as BrowserEditorInput | undefined; }
 
 	constructor(
@@ -647,6 +651,7 @@ export class BrowserEditor extends EditorPane {
 
 	override layout(dimension?: Dimension, _position?: IDomPosition): void {
 		if (dimension) {
+			this._dimension = dimension;
 			for (const contribution of this._contributionInstances.values()) {
 				contribution.onPaneResized(dimension.width);
 			}
@@ -703,8 +708,12 @@ export class BrowserEditor extends EditorPane {
 		// after padding. layout.top/left are local to the available area; pane
 		// info also carries the absolute screen origin so contributions can
 		// reason about pixel alignment.
-		const paneWidth = Math.max(0, wrapperRect.width - padding.left - padding.right);
-		const paneHeight = Math.max(0, wrapperRect.height - padding.top - padding.bottom);
+		// JeffCode: with exact sizes, the page can have every whole size when the panels are resized
+		const editorRect = this._browserContainerWrapper.parentElement?.getBoundingClientRect();
+		const lostWidth = getLostPrecision(this._dimension?.width, editorRect?.width);
+		const lostHeight = getLostPrecision(this._dimension?.height, editorRect?.height);
+		const paneWidth = Math.max(0, wrapperRect.width + lostWidth - padding.left - padding.right);
+		const paneHeight = Math.max(0, wrapperRect.height + lostHeight - padding.top - padding.bottom);
 		const pane: IContainerLayoutPane = {
 			width: paneWidth,
 			height: paneHeight,
