@@ -50,11 +50,15 @@ On first launch JeffCode offers to install the Claude Code extension. You can al
 
 ## Local agents
 
-**Local Agent**, at the right of the status bar, runs an agent on a model installed in [LM Studio](https://lmstudio.ai), in the project you have open. Choose a model: JeffCode starts the server of LM Studio if needed, loads the model, and opens the agent in a tab beside your code. The last model used comes first in the list.
+The robot button at the top right, next to the browser, opens the **Local Agent** panel: a conversation with a model installed in [LM Studio](https://lmstudio.ai), which works in the project you have open. JeffCode starts the server of LM Studio and loads the model when needed. Nothing leaves your computer, and it costs nothing.
 
-The agent is Claude Code running on your model, so the Claude Code extension must be installed; its other sessions keep using your Claude account. A local agent uses the model on your computer only, never one in the cloud. It costs nothing, even though Claude Code shows "API Usage Billing" at the top. It asks before it changes files, runs commands or opens a web page, and does not load your own plugins, hooks and MCP servers, to leave room for your code. JeffCode frees the memory of a model it loaded when the last agent using it is closed.
+- **Model:** the list at the top shows the size of each model, whether it sees pictures (eye) and whether it is larger than your graphics memory. The counters below show the graphics memory, the memory, and the load and temperature of the graphics card (NVIDIA cards only; on macOS, only the memory).
+- **Agent:** *JeffCode* is neutral and light: the model with a few tools to read, search and change files and to run commands. *Claude Code* uses the method of Claude Code on your local model; it needs the Claude Code extension, and takes much more of the context of the model. Your other Claude Code sessions keep using your Claude account.
+- **Permissions:** *Ask First* asks before any change. *Edit Freely* changes the files of the project without asking. *Chat Only* gives no access to your files. Commands, and anything outside of the project, are always asked for.
+- **Pictures:** drop them on the panel, paste them, or use the + button. Files dragged from the explorer are added too.
+- **Dictation:** the microphone button writes what you say, with [Whisper](https://github.com/ggml-org/whisper.cpp) on this computer. The speech model is downloaded the first time (about 580 MB). On macOS, install the program first with `brew install whisper-cpp`.
 
-`jeffcode.localAgent.contextLength` sets how much an agent can keep in mind (65,536 tokens by default). Lower it if a model does not fit in the memory of your graphics card. Local agents work on folders of your computer, not in WSL or SSH windows.
+The memory of a model that JeffCode loaded is freed after 15 minutes without a message (`jeffcode.localAgent.freeMemoryAfter`), when you choose another model, or when the window closes. `jeffcode.localAgent.contextLength` sets how much an agent can keep in mind (65,536 tokens by default): lower it if a model does not fit in your graphics memory. `jeffcode.localAgent.dictationLanguage` changes the language you dictate in. Agents work on folders of your computer, not in WSL or SSH windows.
 
 ## WSL and SSH
 

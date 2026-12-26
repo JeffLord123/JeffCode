@@ -9,6 +9,15 @@ export interface IContentBlock {
 	readonly text?: string;
 	/** Of a `tool_result` block. */
 	readonly content?: string | readonly IContentBlock[];
+	/** Of a `tool_use` block. */
+	readonly id?: string;
+	readonly name?: string;
+	readonly input?: object;
+	/** Of a `tool_result` block. */
+	readonly tool_use_id?: string;
+	readonly is_error?: boolean;
+	/** Of an `image` block. */
+	readonly source?: { readonly type: 'base64'; readonly media_type: string; readonly data: string };
 }
 
 export interface IMessage {

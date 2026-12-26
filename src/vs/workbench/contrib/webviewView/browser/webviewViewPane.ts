@@ -24,6 +24,7 @@ import { Memento } from '../../../common/memento.js';
 import { IViewBadge, IViewDescriptorService } from '../../../common/views.js';
 import { IViewsService } from '../../../services/views/common/viewsService.js';
 import { ExtensionKeyedWebviewOriginStore, IOverlayWebview, IWebviewService, WebviewContentPurpose } from '../../webview/browser/webview.js';
+import { LOCAL_AGENT_VIEW_ID } from '../../jeffcode/common/localAgent.js';
 import { WebviewWindowDragMonitor } from '../../webview/browser/webviewWindowDragMonitor.js';
 import { IWebviewViewService, WebviewView } from './webviewViewService.js';
 import { IActivityService, NumberBadge } from '../../../services/activity/common/activity.js';
@@ -201,7 +202,10 @@ export class WebviewViewPane extends ViewPane {
 			}));
 		}
 
-		this._webviewDisposables.add(new WebviewWindowDragMonitor(getWindow(this.element), () => this._webview.value));
+		// JeffCode: files are dropped on the Local Agent panel, without holding Shift.
+		if (this.id !== LOCAL_AGENT_VIEW_ID) {
+			this._webviewDisposables.add(new WebviewWindowDragMonitor(getWindow(this.element), () => this._webview.value));
+		}
 
 		const source = this._webviewDisposables.add(new CancellationTokenSource());
 

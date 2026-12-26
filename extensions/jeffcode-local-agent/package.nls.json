@@ -1,6 +1,10 @@
 {
 	"displayName": "Local Agents",
 	"description": "Runs coding agents on the models installed in LM Studio, on this computer.",
-	"command.start": "Start Local Agent...",
+	"command.start": "Open Local Agent",
+	"command.new": "New Local Agent Conversation",
+	"view.title": "Local Agent",
+	"config.freeMemoryAfter": "After how many minutes without a message the memory of the model is freed. 0 keeps it until the window is closed.",
+	"config.dictationLanguage": "The language you dictate in, such as fr or en, or auto to recognize it. Empty uses the language of your system.",
 	"config.contextLength": "How much a local agent can keep in mind, in tokens. A larger value lets it work longer on bigger projects, but takes more graphics memory and makes it slower. Models that support less use their own maximum."
 }

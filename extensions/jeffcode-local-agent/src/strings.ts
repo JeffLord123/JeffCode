@@ -1,0 +1,76 @@
+/*---------------------------------------------------------------------------------------------
+ *  Copyright (c) JeffCode contributors. All rights reserved.
+ *  Licensed under the MIT License. See License.txt in the project root for license information.
+ *--------------------------------------------------------------------------------------------*/
+
+import * as vscode from 'vscode';
+
+/** The texts of the page of the panel, which cannot translate them itself. */
+export function getStrings() {
+	return {
+		chooseModel: vscode.l10n.t("Choose a Model"),
+		loadingModels: vscode.l10n.t("Looking for models..."),
+		searchModels: vscode.l10n.t("Search models"),
+		noMatch: vscode.l10n.t("No model has this name."),
+		inMemory: vscode.l10n.t("In memory"),
+		seesImages: vscode.l10n.t("Sees pictures"),
+		noTools: vscode.l10n.t("Not made to use tools: it may not be able to edit files"),
+		tooLarge: vscode.l10n.t("Larger than your graphics memory: it will be slow"),
+		connect: vscode.l10n.t("Start LM Studio"),
+		freeMemory: vscode.l10n.t("Free the Memory of the Model"),
+		newConversation: vscode.l10n.t("New Conversation"),
+		history: vscode.l10n.t("History"),
+		noHistory: vscode.l10n.t("Your conversations in this project will appear here."),
+		deleteConversation: vscode.l10n.t("Delete"),
+		vram: vscode.l10n.t("VRAM"),
+		ram: vscode.l10n.t("RAM"),
+		gpu: vscode.l10n.t("GPU"),
+		temperature: vscode.l10n.t("Temperature of the graphics card"),
+		emptyTitle: vscode.l10n.t("What should we work on?"),
+		emptyProject: vscode.l10n.t("The agent works in {0}, with a model that stays on this computer."),
+		emptyNoProject: vscode.l10n.t("No local project is open: you can chat, but the agent cannot see files."),
+		placeholder: vscode.l10n.t("Write, dictate or drop a picture"),
+		attach: vscode.l10n.t("Add a Picture"),
+		removeImage: vscode.l10n.t("Remove the Picture"),
+		notAPicture: vscode.l10n.t("Only pictures can be added."),
+		cannotSee: vscode.l10n.t("This model cannot see pictures. Choose one with the eye icon."),
+		dropHere: vscode.l10n.t("Drop the picture here"),
+		send: vscode.l10n.t("Send"),
+		stop: vscode.l10n.t("Stop"),
+		dictate: vscode.l10n.t("Dictate"),
+		stopDictation: vscode.l10n.t("Finish Dictation"),
+		listening: vscode.l10n.t("Listening. Click again when you are done, Escape to cancel."),
+		transcribing: vscode.l10n.t("Writing what you said..."),
+		agent: vscode.l10n.t("Agent"),
+		harnessJeffcode: vscode.l10n.t("JeffCode"),
+		harnessJeffcodeDetail: vscode.l10n.t("Neutral and light: the model and a few tools"),
+		harnessClaude: vscode.l10n.t("Claude Code"),
+		harnessClaudeDetail: vscode.l10n.t("The method of Claude Code, on your local model"),
+		harnessNote: vscode.l10n.t("Changing it starts a new conversation."),
+		permissions: vscode.l10n.t("Permissions"),
+		modeAsk: vscode.l10n.t("Ask First"),
+		modeAskDetail: vscode.l10n.t("Asks before it changes a file or runs a command"),
+		modeEdits: vscode.l10n.t("Edit Freely"),
+		modeEditsDetail: vscode.l10n.t("Changes files of the project, asks before commands"),
+		modeChat: vscode.l10n.t("Chat Only"),
+		modeChatDetail: vscode.l10n.t("No access to your files"),
+		activityLoading: vscode.l10n.t("Loading the model"),
+		activityReading: vscode.l10n.t("Reading"),
+		activityThinking: vscode.l10n.t("Thinking"),
+		activityWriting: vscode.l10n.t("Writing"),
+		activityRunning: vscode.l10n.t("Using a tool"),
+		activityWaiting: vscode.l10n.t("Waiting for your answer"),
+		thought: vscode.l10n.t("Thoughts"),
+		allow: vscode.l10n.t("Allow"),
+		allowEdits: vscode.l10n.t("Allow All Edits"),
+		deny: vscode.l10n.t("Refuse"),
+		denied: vscode.l10n.t("Refused"),
+		failed: vscode.l10n.t("Failed"),
+		openFile: vscode.l10n.t("Open File"),
+		copy: vscode.l10n.t("Copy"),
+		context: vscode.l10n.t("Context {0}%"),
+		speed: vscode.l10n.t("{0} tokens/s"),
+	};
+}
+
+export type Strings = ReturnType<typeof getStrings>;

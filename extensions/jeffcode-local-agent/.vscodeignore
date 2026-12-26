@@ -3,4 +3,6 @@ tsconfig*.json
 **/*.tsbuildinfo
 out/**
 esbuild*.mts
+webview-src/**
+.gitignore
 package-lock.json

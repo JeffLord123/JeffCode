@@ -376,9 +376,21 @@ importers:
 
   jeffcode-local-agent:
     devDependencies:
+      '@types/markdown-it':
+        specifier: ^14.1.2
+        version: 14.1.2
       '@types/node':
         specifier: 24.x
         version: 24.12.4
+      '@types/vscode-webview':
+        specifier: ^1.57.0
+        version: 1.57.0
+      '@vscode/codicons':
+        specifier: ^0.0.36
+        version: 0.0.36
+      markdown-it:
+        specifier: ^14.2.0
+        version: 14.3.3
 
   json-language-features:
     dependencies:

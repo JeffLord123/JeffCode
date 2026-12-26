@@ -22,8 +22,9 @@
   ],
   "main": "./out/extension",
   "scripts": {
-    "compile": "gulp compile-extension:jeffcode-local-agent",
-    "watch": "gulp watch-extension:jeffcode-local-agent"
+    "compile": "gulp compile-extension:jeffcode-local-agent && pnpm run build-webview",
+    "watch": "pnpm run build-webview && gulp watch-extension:jeffcode-local-agent",
+    "build-webview": "node ./esbuild.webview.mts"
   },
   "contributes": {
     "commands": [
@@ -32,6 +33,12 @@
         "title": "%command.start%",
         "category": "JeffCode",
         "icon": "$(hubot)"
+      },
+      {
+        "command": "jeffcode.localAgent.new",
+        "title": "%command.new%",
+        "category": "JeffCode",
+        "icon": "$(add)"
       }
     ],
     "configuration": {
@@ -43,12 +50,49 @@
           "minimum": 32768,
           "scope": "machine",
           "description": "%config.contextLength%"
+        },
+        "jeffcode.localAgent.freeMemoryAfter": {
+          "type": "integer",
+          "default": 15,
+          "minimum": 0,
+          "scope": "machine",
+          "description": "%config.freeMemoryAfter%"
+        },
+        "jeffcode.localAgent.dictationLanguage": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "pattern": "^([a-z]{2}|auto)?$",
+          "description": "%config.dictationLanguage%"
         }
       }
+    },
+    "viewsContainers": {
+      "secondarySidebar": [
+        {
+          "id": "jeffcode-local-agent",
+          "title": "%view.title%",
+          "icon": "media/agent.svg"
+        }
+      ]
+    },
+    "views": {
+      "jeffcode-local-agent": [
+        {
+          "type": "webview",
+          "id": "jeffcode.localAgent.view",
+          "name": "%view.title%",
+          "icon": "media/agent.svg"
+        }
+      ]
     }
   },
   "devDependencies": {
-    "@types/node": "24.x"
+    "@types/markdown-it": "^14.1.2",
+    "@types/node": "24.x",
+    "@types/vscode-webview": "^1.57.0",
+    "@vscode/codicons": "^0.0.36",
+    "markdown-it": "^14.2.0"
   },
   "repository": {
     "type": "git",

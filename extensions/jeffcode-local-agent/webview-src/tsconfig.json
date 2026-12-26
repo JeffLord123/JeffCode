@@ -1,0 +1,21 @@
+{
+	"extends": "../../tsconfig.base.json",
+	"compilerOptions": {
+		"rootDir": "..",
+		"outDir": "./dist/",
+		"noEmit": true,
+		"lib": [
+			"ES2024",
+			"DOM",
+			"DOM.Iterable"
+		],
+		"types": [
+			"vscode-webview",
+			"node"
+		]
+	},
+	"include": [
+		"./**/*",
+		"../../../src/vscode-dts/vscode.d.ts"
+	]
+}

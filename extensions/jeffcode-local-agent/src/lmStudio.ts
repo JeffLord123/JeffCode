@@ -33,6 +33,7 @@ export interface ILocalModel {
 	readonly maxContextLength: number;
 	/** Whether the model was trained to use tools, without which an agent can only talk. */
 	readonly usesTools: boolean;
+	readonly seesImages: boolean;
 	readonly loaded: readonly ILoadedModel[];
 }
 
@@ -46,7 +47,7 @@ interface IModelsResponse {
 		readonly quantization?: { readonly name?: string | null } | null;
 		readonly size_bytes?: number;
 		readonly max_context_length?: number;
-		readonly capabilities?: { readonly trained_for_tool_use?: boolean } | null;
+		readonly capabilities?: { readonly trained_for_tool_use?: boolean; readonly vision?: boolean } | null;
 		readonly loaded_instances?: readonly { readonly id: string; readonly config?: { readonly context_length?: number } }[];
 	}[];
 }
@@ -112,6 +113,7 @@ export async function listModels(): Promise<ILocalModel[] | undefined> {
 		size: model.size_bytes ?? 0,
 		maxContextLength: model.max_context_length ?? 0,
 		usesTools: model.capabilities?.trained_for_tool_use === true,
+		seesImages: model.capabilities?.vision === true,
 		loaded: (model.loaded_instances ?? []).map(instance => ({ id: instance.id, contextLength: instance.config?.context_length ?? 0 })),
 	}));
 }
