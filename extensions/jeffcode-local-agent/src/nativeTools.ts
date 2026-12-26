@@ -64,13 +64,13 @@ function limit(text: string): string {
 	return text.length > maxOutput ? `${text.substring(0, maxOutput)}\n[Cut: ${text.length - maxOutput} more characters]` : text;
 }
 
-function run(file: string, args: readonly string[], cwd: string, signal: AbortSignal, timeout: number): Promise<{ readonly code: number | null; readonly output: string; readonly timedOut: boolean }> {
+function run(file: string, args: readonly string[], cwd: string, signal: AbortSignal, timeout: number, maxLength = maxOutput * 4): Promise<{ readonly code: number | null; readonly output: string; readonly timedOut: boolean }> {
 	return new Promise((resolve, reject) => {
 		const child = spawn(file, args, { cwd, windowsHide: true, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
 		let output = '';
 		let timedOut = false;
 		const collect = (chunk: string) => {
-			if (output.length < maxOutput * 4) {
+			if (output.length < maxLength) {
 				output += chunk;
 			}
 		};
@@ -110,6 +110,12 @@ async function searchProject(args: readonly string[], folder: string, signal: Ab
 	}
 	const lines = output.trimEnd().split(/\r?\n/).map(line => line.length > 400 ? `${line.substring(0, 400)}…` : line);
 	return limit(lines.slice(0, maxResults).join('\n') + (lines.length > maxResults ? `\n[${lines.length - maxResults} more. Be more precise.]` : ''));
+}
+
+/** All the files of a project, with slashes, without those git ignores. */
+export async function listProjectFiles(folder: string): Promise<string[]> {
+	const { output } = await run(ripgrep(), ['--no-config', '--hidden', '--glob', '!.git', '--files'], folder, new AbortController().signal, 15_000, 20_000_000);
+	return output.split(/\r?\n/).filter(line => !!line).map(line => line.replace(/\\/g, '/'));
 }
 
 async function readText(file: string): Promise<string> {

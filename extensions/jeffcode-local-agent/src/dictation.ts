@@ -106,6 +106,7 @@ interface IRunningServer {
 export class Dictation {
 
 	private _server: Promise<IRunningServer> | undefined;
+	private _language = '';
 	private _idleTimer: NodeJS.Timeout | undefined;
 	private _installing: Promise<boolean> | undefined;
 
@@ -118,13 +119,16 @@ export class Dictation {
 	}
 
 	/** Starts the server ahead of time, while the user speaks. */
-	warmUp(): void {
-		this._getServer().catch(() => { /* `transcribe` tries again and tells why. */ });
+	warmUp(language: string): void {
+		this._getServer(language).catch(() => { /* `transcribe` tries again and tells why. */ });
 	}
 
-	/** @param recording a WAV file, 16 kHz mono. */
-	async transcribe(recording: Buffer): Promise<string> {
-		const { url } = await this._getServer();
+	/**
+	 * @param recording a WAV file, 16 kHz mono.
+	 * @param language the one that is spoken, or `auto`. With a wrong one, Whisper may translate.
+	 */
+	async transcribe(recording: Buffer, language: string): Promise<string> {
+		const { url } = await this._getServer(language);
 		this._restartIdleTimer();
 		const text = await postRecording(url, recording);
 		this._restartIdleTimer();
@@ -210,9 +214,13 @@ export class Dictation {
 		});
 	}
 
-	private _getServer(): Promise<IRunningServer> {
+	private _getServer(language: string): Promise<IRunningServer> {
+		if (this._language !== language) {
+			this.dispose();
+			this._language = language;
+		}
 		if (!this._server) {
-			const starting = this._startServer();
+			const starting = this._startServer(language);
 			this._server = starting;
 			starting.then(server => server.process.once('exit', () => {
 				if (this._server === starting) {
@@ -223,7 +231,7 @@ export class Dictation {
 		return this._server;
 	}
 
-	private async _startServer(): Promise<IRunningServer> {
+	private async _startServer(language: string): Promise<IRunningServer> {
 		const program = await this._findProgram();
 		if (!program) {
 			throw new Error(vscode.l10n.t("Whisper was not found."));
@@ -232,7 +240,6 @@ export class Dictation {
 		// Pages open in a browser could reach the port, not guess the address.
 		const route = `/${randomBytes(24).toString('hex')}`;
 		const threads = Math.max(2, Math.min(16, Math.floor(os.cpus().length / 2)));
-		const language = vscode.workspace.getConfiguration('jeffcode.localAgent').get<string>('dictationLanguage') || Intl.DateTimeFormat().resolvedOptions().locale.split('-')[0];
 		const child = spawn(program, [
 			'--model', path.join(this._directory, speechModel.name), '--vad', '--vad-model', path.join(this._directory, voiceModel.name),
 			'--host', host, '--port', String(port), '--inference-path', route, '--threads', String(threads),

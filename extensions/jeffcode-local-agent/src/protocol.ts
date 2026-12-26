@@ -13,6 +13,28 @@ export interface IImage {
 	readonly mediaType: string;
 	/** In base64. */
 	readonly data: string;
+	readonly name?: string;
+}
+
+/** A PDF or a text file given with a message. */
+export interface IDocument {
+	readonly name: string;
+	readonly text: string;
+	/** What its first pages look like, for the models that see pictures. */
+	readonly pages: readonly IImage[];
+}
+
+/** A file the page reads itself. */
+export interface IDroppedFile {
+	readonly name: string;
+	readonly data: Uint8Array;
+}
+
+/** What the user sends. */
+export interface IDraft {
+	readonly text: string;
+	readonly images: readonly IImage[];
+	readonly documents: readonly IDocument[];
 }
 
 export interface IDiffLine {
@@ -38,8 +60,21 @@ export interface IToolView {
 	readonly status: ToolStatus;
 }
 
+export interface IUserItem {
+	readonly kind: 'user';
+	readonly id: string;
+	readonly text: string;
+	readonly images: readonly IImage[];
+	/** Missing in the conversations of the first version. */
+	readonly documents?: readonly IDocument[];
+	/** Whether the conversation can go back to before this message. */
+	readonly canUndo?: boolean;
+	/** How long the agent worked on it, in ms, once it is done. */
+	readonly duration?: number;
+}
+
 export type TranscriptItem =
-	| { readonly kind: 'user'; readonly id: string; readonly text: string; readonly images: readonly IImage[] }
+	| IUserItem
 	| { readonly kind: 'text' | 'thinking'; readonly id: string; readonly text: string }
 	| { readonly kind: 'tool'; readonly id: string; readonly tool: IToolView }
 	| { readonly kind: 'notice'; readonly id: string; readonly text: string; readonly error: boolean };
@@ -70,7 +105,23 @@ export interface IModelView {
 	readonly loaded: boolean;
 }
 
+export type ModelOrder = 'size' | 'name';
+
+export interface ILanguageView {
+	/** `auto` to follow the messages. */
+	readonly code: string;
+	readonly name: string;
+}
+
 export interface IPanelState {
+	/** Name of the conversation, once it has one. */
+	readonly title: string | undefined;
+	readonly modelOrder: ModelOrder;
+	/** The language the agent is told to answer in, and those that can be chosen. */
+	readonly language: ILanguageView;
+	readonly languages: readonly ILanguageView[];
+	/** The language the model last answered in, when it is not the one it was told. */
+	readonly otherLanguage: string | undefined;
 	/** `undefined` while they are being listed. */
 	readonly models: readonly IModelView[] | undefined;
 	/** Why there are no models. */
@@ -115,17 +166,19 @@ export type MessageToPanel =
 	| { readonly type: 'stats'; readonly stats: ISystemStats }
 	| { readonly type: 'history'; readonly conversations: readonly IConversationSummary[] }
 	| { readonly type: 'dictation'; readonly state: DictationState; readonly text?: string }
-	/** Gives back a message that could not be sent. */
-	| { readonly type: 'draft'; readonly text: string; readonly images: readonly IImage[] }
-	/** What was dropped from the explorer: pictures, and the paths of the other files. */
-	| { readonly type: 'dropped'; readonly images: readonly IImage[]; readonly paths: readonly string[] }
+	/** Gives back a message that could not be sent, or that was undone. */
+	| { readonly type: 'draft'; readonly draft: IDraft }
+	/** What was dropped from the explorer, or converted. */
+	| { readonly type: 'dropped'; readonly images: readonly IImage[]; readonly files: readonly IDroppedFile[]; readonly paths: readonly string[]; readonly refused: readonly string[] }
+	/** The files of the project that answer a search. */
+	| { readonly type: 'files'; readonly query: string; readonly paths: readonly string[] }
 	| { readonly type: 'focus' };
 
 export type ApprovalAnswer = 'allow' | 'allowEdits' | 'deny';
 
 export type MessageFromPanel =
 	| { readonly type: 'ready' }
-	| { readonly type: 'send'; readonly text: string; readonly images: readonly IImage[] }
+	| { readonly type: 'send'; readonly draft: IDraft }
 	| { readonly type: 'stop' }
 	| { readonly type: 'answer'; readonly id: string; readonly answer: ApprovalAnswer }
 	| { readonly type: 'new' }
@@ -139,5 +192,13 @@ export type MessageFromPanel =
 	| { readonly type: 'deleteConversation'; readonly id: string }
 	| { readonly type: 'dictate'; readonly action: 'start' | 'stop' | 'cancel' }
 	| { readonly type: 'drop'; readonly uris: readonly string[] }
+	/** A picture the page cannot read by itself. */
+	| { readonly type: 'convert'; readonly file: IDroppedFile }
+	| { readonly type: 'findFiles'; readonly query: string }
+	/** Goes back to before a message; `files` also puts back the files the agent changed since. */
+	| { readonly type: 'undo'; readonly id: string; readonly files: boolean }
+	| { readonly type: 'modelOrder'; readonly order: ModelOrder }
+	| { readonly type: 'language'; readonly code: string }
+	| { readonly type: 'openImage'; readonly image: IImage }
 	| { readonly type: 'openFile'; readonly path: string }
 	| { readonly type: 'openLink'; readonly url: string };

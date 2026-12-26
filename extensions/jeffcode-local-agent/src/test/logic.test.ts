@@ -8,13 +8,18 @@ import { promises as fs } from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { fitMessages } from '../contextWindow';
+import { FileHistory } from '../fileHistory';
+import { detectLanguage, parseLocale } from '../language';
 import { diffLines } from '../lineDiff';
+import { findMentions, rankFiles } from '../mentions';
 import { IMessage } from '../messages';
 import { AnswerBuilder } from '../messageStream';
+import { encodePng, findPreview, readPsd } from '../pictureFormats';
 import { needsApproval } from '../policy';
 import { PermissionMode, ToolAction } from '../protocol';
 import { parseNvidia, parseVmStat } from '../systemStats';
 import { replaceOnce } from '../textEdit';
+import { cleanTitle } from '../titles';
 
 suite('Local agent', () => {
 
@@ -100,5 +105,90 @@ suite('Local agent', () => {
 			{ vramUsed: 5344 * mebibyte, vramTotal: 32607 * mebibyte, load: 1, temperature: 37 }, { vramUsed: 300 * mebibyte, vramTotal: 2000 * mebibyte, load: 80, temperature: 60 }, undefined,
 			6 * 16384, undefined,
 		]);
+	});
+
+	test('recognizes the language of an answer, and of the system', () => {
+		assert.deepStrictEqual([
+			'J\'ai retiré les coins arrondis de toutes les cartes de la page. Les deux fichiers sont à jour.',
+			'I have removed the rounded corners from all the cards on the page. Both files are up to date.',
+			'He quitado las esquinas redondeadas de todas las tarjetas de la página, y los archivos están al día.',
+			'OK.', '```ts\nconst the = is(and, of, to, in, for);\n```',
+		].map(detectLanguage), ['fr', 'en', 'es', undefined, undefined]);
+		assert.deepStrictEqual(['\r\nHKEY_CURRENT_USER\\Control Panel\\International\r\n    LocaleName    REG_SZ    fr-FR\r\n', 'pt_BR\n', 'zh-Hans-CN', 'en_US.UTF-8', 'de_DE@euro', 'C', ''].map(parseLocale), ['fr', 'pt', 'zh', 'en', 'de', undefined, undefined]);
+	});
+
+	test('finds the files that are mentioned, and those that answer a search', () => {
+		assert.deepStrictEqual(findMentions('Look at @src/a.ts, (@"my file.md") and me@home.com or @src/a.ts. @'), ['src/a.ts', 'my file.md']);
+		const files = ['src/components/PhotoCard.tsx', 'src/pages/photo/index.ts', 'README.md', 'src/photo.css'];
+		assert.deepStrictEqual([rankFiles(files, 'photo', 4), rankFiles(files, 'pcard', 4), rankFiles(files, 'pages\\', 1), rankFiles(files, '', 2).length, rankFiles(files, 'zz', 4)], [
+			['src/photo.css', 'src/pages/photo/', 'src/components/PhotoCard.tsx', 'src/pages/photo/index.ts'],
+			['src/components/PhotoCard.tsx'], ['src/pages/photo/'], 2, [],
+		]);
+	});
+
+	test('puts the files back as they were before a message', async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), 'jeffcode-agent-'));
+		try {
+			const [edited, created, touched] = ['a.txt', 'new/b.txt', 'c.txt'].map(name => path.join(root, name));
+			const write = async (history: FileHistory, turn: string, file: string, content: string) => {
+				await history.before(turn, file);
+				await fs.mkdir(path.dirname(file), { recursive: true });
+				await fs.writeFile(file, content);
+				await history.after(file);
+			};
+			const state = () => Promise.all([edited, created, touched].map(file => fs.readFile(file, 'utf8').catch(() => 'none')));
+			await fs.writeFile(edited, 'one');
+			await fs.writeFile(touched, 'mine');
+			await write(new FileHistory(path.join(root, 'history')), '1', edited, 'two');
+			const history = new FileHistory(path.join(root, 'history')); // As after a restart.
+			await write(history, '2', edited, 'three');
+			await write(history, '2', edited, 'four');
+			await write(history, '2', created, 'new');
+			await write(history, '2', touched, 'changed');
+			await fs.writeFile(touched, 'changed again by someone else');
+			const seen: unknown[] = [];
+			const second = new Set(['2']);
+			const plan = await history.plan(second);
+			seen.push(plan.changedSince.map(file => path.basename(file)));
+			await history.restore(plan, second);
+			seen.push(await state());
+			await write(history, '3', edited, 'five');
+			await history.merge(new Set(['3']), '1'); // Only the conversation is undone.
+			const first = new Set(['1']);
+			const all = await history.plan(first);
+			seen.push(all.changedSince);
+			await history.restore(all, first);
+			seen.push(await state(), (await history.plan(new Set(['1', '2', '3']))).files);
+			assert.deepStrictEqual(seen, [['c.txt'], ['two', 'none', 'mine'], [], ['one', 'none', 'mine'], []]);
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
+	test('reads the flattened picture of a Photoshop file, and the preview of a raw photo', () => {
+		const number = (value: number, size: number) => {
+			const buffer = Buffer.alloc(size);
+			buffer.writeUIntBE(value, 0, size);
+			return buffer;
+		};
+		// Two by two: a packed line of the same value, then a line as it is.
+		const lines = [[255, 10], [0, 20], [30, 40]].flatMap(([same, other]) => [Buffer.from([0xFF, same]), Buffer.from([1, other, other + 1])]);
+		const header = [Buffer.from('8BPS'), number(1, 2), Buffer.alloc(6), number(3, 2), number(2, 4), number(2, 4), number(8, 2), number(3, 2), Buffer.alloc(12), number(1, 2)];
+		const pixels = readPsd(Buffer.concat([...header, ...lines.map(line => number(line.length, 2)), ...lines]), 100);
+		assert.deepStrictEqual(pixels && { ...pixels, data: [...pixels.data] }, { width: 2, height: 2, data: [255, 0, 30, 255, 0, 30, 10, 20, 40, 11, 21, 41] });
+		assert.deepStrictEqual([encodePng(pixels!).readUInt32BE(16), encodePng(pixels!).toString('latin1', 1, 4)], [2, 'PNG']);
+
+		const jpeg = (width: number, fill: number, frame = 0xC0) => Buffer.from([
+			0xFF, 0xD8, 0xFF, frame, 0, 11, 8, 0, 10, 0, width, 1, 1, 0x11, 0, 0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0, fill, 0xFF, 0, fill, 0xFF, 0xD9,
+		]);
+		const preview = findPreview(Buffer.concat([Buffer.from('raw'), jpeg(16, 1), Buffer.from([0xFF, 0xD8, 0xFF, 0]), jpeg(200, 2), jpeg(250, 3, 0xC3)]));
+		assert.deepStrictEqual([preview && Buffer.compare(preview, jpeg(200, 2)), findPreview(Buffer.from('nothing'))], [0, undefined]);
+	});
+
+	test('keeps only the name of a conversation', () => {
+		assert.deepStrictEqual([
+			'"Coins droits des cartes."', '**Titre : Fond noir de la page**\n\nVoici pourquoi.', 'Here is the name:\n- Smiley de la page faune', '<think>\nhm\n</think>\nPhoto', '  ',
+			'Un nom beaucoup trop long pour tenir dans la liste des conversations du panneau',
+		].map(cleanTitle), ['Coins droits des cartes', 'Fond noir de la page', 'Smiley de la page faune', 'Photo', undefined, 'Un nom beaucoup trop long pour tenir dans la liste des…']);
 	});
 });

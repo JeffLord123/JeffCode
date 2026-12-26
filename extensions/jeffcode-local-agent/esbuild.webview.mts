@@ -12,6 +12,7 @@ const srcDir = path.join(import.meta.dirname, 'webview-src');
 run({
 	entryPoints: {
 		'index': path.join(srcDir, 'index.ts'),
+		'pdf': path.join(srcDir, 'pdf.ts'),
 		'codicon': path.join(resolvePackageDirectory(import.meta.dirname, '@vscode/codicons'), 'dist', 'codicon.css'),
 	},
 	srcDir,

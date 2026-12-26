@@ -7,6 +7,7 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { fitMessages } from './contextWindow';
 import { IHarness, ITurn, ITurnSink } from './harness';
+import { languageName, languageReminder } from './language';
 import { IContentBlock, IMessage } from './messages';
 import { streamMessage } from './messageStream';
 import { IPreparedTool, nativeTools, prepareTool } from './nativeTools';
@@ -16,39 +17,61 @@ import { toolLabel } from './toolLabels';
 
 const maxSteps = 60;
 
-function createSystem(folder: string | undefined): string {
+/** What is kept of a conversation; the first version only kept the messages. */
+interface ISession {
+	readonly messages: IMessage[];
+	/** Where each message of the user starts. */
+	readonly turns: readonly { readonly id: string; readonly start: number }[];
+}
+
+function createSystem(folder: string | undefined, language: string | undefined): string {
 	const date = new Date().toISOString().substring(0, 10);
+	const languageRule = language ? `Always write to the user in ${languageName(language, 'en')}, even when the files are in another language. ${languageReminder(language)}` : 'Always write in the language of the last message of the user.';
 	return folder
 		? [
 			`You are a coding agent in JeffCode, a code editor. You work in the project "${path.basename(folder)}", on ${process.platform === 'win32' ? 'Windows' : process.platform === 'darwin' ? 'macOS' : 'Linux'}. Today is ${date}.`,
 			'Use your tools to look at the project and to do what the user asks, rather than telling them how to do it. Look at the files before you answer about them. Only change what was asked.',
 			'If the user refuses a tool, do not try it again: ask what they prefer.',
-			'When you are done, say in a few words what you did. Always write in the language of the last message of the user.',
+			'When you are done, say in a few words what you did.',
+			languageRule,
 		].join('\n')
-		: `You are a helpful assistant in JeffCode, a code editor. You cannot see or change files here. Today is ${date}. Always write in the language of the last message of the user.`;
+		: `You are a helpful assistant in JeffCode, a code editor. You cannot see or change files here. Today is ${date}. ${languageRule}`;
 }
 
 /** The agent of JeffCode: the model, a few tools and nothing else. */
 export class NativeHarness implements IHarness {
 
 	private _messages: IMessage[];
+	private _turns: ISession['turns'];
 
 	constructor(saved: unknown) {
-		this._messages = Array.isArray(saved) ? saved as IMessage[] : [];
+		const session: ISession | undefined = Array.isArray(saved) ? { messages: saved, turns: [] } : saved as ISession | undefined;
+		this._messages = session?.messages ?? [];
+		this._turns = session?.turns ?? [];
 	}
 
-	save(): unknown {
-		return this._messages;
+	save(): ISession {
+		return { messages: this._messages, turns: this._turns };
+	}
+
+	undo(ids: ReadonlySet<string>): void {
+		const index = this._turns.findIndex(turn => ids.has(turn.id));
+		if (index >= 0) {
+			this._messages = this._messages.slice(0, this._turns[index].start);
+			this._turns = this._turns.slice(0, index);
+		}
 	}
 
 	dispose(): void { }
 
 	async run(turn: ITurn, sink: ITurnSink, signal: AbortSignal): Promise<void> {
 		const before = this._messages;
+		const turnsBefore = this._turns;
+		this._turns = [...turnsBefore, { id: turn.id, start: before.length }];
 		this._messages = [...before, {
 			role: 'user', content: [
 				...turn.images.map((image): IContentBlock => ({ type: 'image', source: { type: 'base64', media_type: image.mediaType, data: image.data } })),
-				{ type: 'text', text: turn.text || 'Look at this picture.' },
+				{ type: 'text', text: `${turn.text || 'Look at this picture.'}${turn.language ? `\n\n[${languageReminder(turn.language)}]` : ''}` },
 			]
 		}];
 		let answered = false;
@@ -64,6 +87,7 @@ export class NativeHarness implements IHarness {
 		} catch (error) {
 			if (!answered) {
 				this._messages = before; // The user sends the message again.
+				this._turns = turnsBefore;
 			}
 			if (!signal.aborted) {
 				throw error;
@@ -78,7 +102,7 @@ export class NativeHarness implements IHarness {
 		const maxTokens = Math.min(16_384, Math.floor(contextLength / 4));
 		sink.activity('reading');
 		const answer = await streamMessage({
-			model: turn.model.id, system: createSystem(folder), tools: folder ? nativeTools : [], maxTokens,
+			model: turn.model.id, system: createSystem(folder, turn.language), tools: folder ? nativeTools : [], maxTokens,
 			messages: fitMessages(this._messages, contextLength - maxTokens - 1500),
 		}, {
 			text: text => {
@@ -107,11 +131,13 @@ export class NativeHarness implements IHarness {
 		}
 		// Every tool gets a result, even once stopped: a session with a missing one is refused by the models.
 		const results: IContentBlock[] = [];
-		for (const tool of tools) {
+		for (const [index, tool] of tools.entries()) {
 			const { text, failed } = signal.aborted ? { text: 'The user stopped before this.', failed: true }
 				: answer.invalid.has(tool.id!) ? { text: 'The parameters of the tool are not valid JSON.', failed: true }
 					: await this._useTool(tool, turn, folder, sink, signal);
-			results.push({ type: 'tool_result', tool_use_id: tool.id, content: text, ...(failed ? { is_error: true } : {}) });
+			// Small models go back to English after a few files in English, unless they are told again.
+			const reminder = turn.language && index === tools.length - 1 ? `\n\n[${languageReminder(turn.language)}]` : '';
+			results.push({ type: 'tool_result', tool_use_id: tool.id, content: text + reminder, ...(failed ? { is_error: true } : {}) });
 		}
 		this._messages.push({ role: 'user', content: results });
 		return signal.aborted;
@@ -137,7 +163,14 @@ export class NativeHarness implements IHarness {
 			}
 			sink.activity('running');
 			show({ status: 'running' });
+			const changes = prepared.diff && prepared.file;
+			if (changes) {
+				await turn.beforeChange(changes);
+			}
 			const output = await prepared.run(signal);
+			if (changes) {
+				await turn.afterChange(changes);
+			}
 			show({ status: 'done', output: prepared.diff ? undefined : output });
 			return { text: output, failed: false };
 		} catch (error) {

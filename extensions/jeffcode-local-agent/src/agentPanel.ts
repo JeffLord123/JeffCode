@@ -8,25 +8,33 @@ import { promises as fs } from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { AdapterServer } from './adapterServer';
+import { convertDropped, createPrompt, ProjectFiles, readDropped } from './attachments';
 import { ClaudeHarness } from './claudeHarness';
 import { ConversationStore } from './conversationStore';
 import { Dictation } from './dictation';
+import { FileHistory } from './fileHistory';
 import { IHarness, ITurnSink } from './harness';
+import { autoLanguage, detectLanguage, languageCodes, languageName, readSystemLanguage } from './language';
 import { ILocalModel, listModels, lmStudioUrl, startServer } from './lmStudio';
+import { rankFiles } from './mentions';
 import { ModelHolder } from './modelHolder';
 import { ModelLeases } from './modelLeases';
 import { NativeHarness } from './nativeHarness';
-import { ActivityKind, ApprovalAnswer, HarnessId, IActivity, IImage, IPanelState, IUsage, MessageFromPanel, MessageToPanel, PermissionMode, TranscriptItem } from './protocol';
+import { ActivityKind, ApprovalAnswer, HarnessId, IActivity, IDraft, IImage, IPanelState, IUsage, IUserItem, MessageFromPanel, MessageToPanel, ModelOrder, PermissionMode, TranscriptItem } from './protocol';
 import { getStrings } from './strings';
 import { SystemStats } from './systemStats';
+import { createTitle } from './titles';
 
 export const viewId = 'jeffcode.localAgent.view';
 const claudeCodeExtension = 'anthropic.claude-code';
 const lastModelKey = 'lastModel';
 const harnessKey = 'harness';
 const modeKey = 'mode';
-const imageTypes: { readonly [extension: string]: string | undefined } = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.svg': 'image/svg+xml', '.avif': 'image/avif', '.bmp': 'image/bmp' };
-const maxImageSize = 40_000_000;
+const modelOrderKey = 'modelOrder';
+/** The language each model last answered in, for those that do not follow the one they are told. */
+const otherLanguagesKey = 'otherLanguages';
+const maxFoundFiles = 30;
+const maxRecap = 20_000;
 /** Commands of the workbench, which can use the microphone; webviews cannot. */
 const microphone = { start: '_jeffcode.microphone.start', stop: '_jeffcode.microphone.stop', cancel: '_jeffcode.microphone.cancel' };
 
@@ -52,7 +60,13 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 	private _harnessId: HarnessId;
 	private _mode: PermissionMode;
 
+	private _systemLanguage = 'en';
+	private readonly _projectFiles = new ProjectFiles();
+
 	private _conversationId: string = randomUUID();
+	private _title: string | undefined;
+	private _fileHistory: FileHistory;
+	private _naming: AbortController | undefined;
 	private _items: TranscriptItem[] = [];
 	private _session: unknown;
 	private _harness: IHarness | undefined;
@@ -67,12 +81,19 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 		this._models = new ModelHolder(new ModelLeases(path.join(storage, 'leases')), () => this._postState());
 		this._dictation = new Dictation(path.join(storage, 'dictation'));
 		this._store = new ConversationStore(path.join((_context.storageUri ?? _context.globalStorageUri).fsPath, 'conversations'));
+		this._fileHistory = new FileHistory(this._store.historyDirectory(this._conversationId));
+		void readSystemLanguage().then(language => {
+			this._systemLanguage = language;
+			this._postState();
+		});
+		void fs.rm(this._picturesDirectory, { recursive: true, force: true });
 		this._model = _context.globalState.get<string>(lastModelKey);
 		this._harnessId = _context.globalState.get<HarnessId>(harnessKey, 'jeffcode');
 		this._mode = _context.workspaceState.get<PermissionMode>(modeKey, 'ask');
 		this._disposables.push(
 			this._adapter, this._stats, this._dictation,
 			vscode.workspace.onDidChangeWorkspaceFolders(() => this._postState()),
+			vscode.workspace.onDidChangeConfiguration(event => event.affectsConfiguration('jeffcode.localAgent') && this._postState()),
 		);
 	}
 
@@ -125,7 +146,14 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 	}
 
 	private _postState(): void {
+		const toView = (code: string) => ({ code, name: code === autoLanguage ? '' : languageName(code, vscode.env.language) });
+		const otherLanguage = this._model && this._context.globalState.get<Record<string, string>>(otherLanguagesKey)?.[this._model];
 		const state: IPanelState = {
+			title: this._shownTitle,
+			modelOrder: this._context.globalState.get<ModelOrder>(modelOrderKey, 'size'),
+			language: toView(this._language),
+			languages: [...new Set([this._systemLanguage, ...languageCodes])].map(toView),
+			otherLanguage: otherLanguage && otherLanguage !== this._language ? languageName(otherLanguage, vscode.env.language) : undefined,
 			models: this._installed?.map(model => ({
 				key: model.key, name: model.name, size: model.size, seesImages: model.seesImages, usesTools: model.usesTools, loaded: model.loaded.length > 0,
 				description: [model.parameters, model.quantization, vscode.l10n.t("{0} GB", (model.size / 1e9).toFixed(1))].filter(part => !!part).join(' · '),
@@ -140,6 +168,20 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 			holdsModel: this._models.isHolding,
 		};
 		this._post({ type: 'state', state });
+	}
+
+	/** The language of the answers: the one that was chosen, or the one of the system. */
+	private get _language(): string {
+		return this._configuration.get<string>('language') || this._systemLanguage;
+	}
+
+	private get _configuration(): vscode.WorkspaceConfiguration {
+		return vscode.workspace.getConfiguration('jeffcode.localAgent');
+	}
+
+	/** Pictures opened in the editor, which needs a file. Emptied at each start. */
+	private get _picturesDirectory(): string {
+		return path.join((this._context.storageUri ?? this._context.globalStorageUri).fsPath, 'pictures');
 	}
 
 	/** The project the agent works in: the one of the active file, or the first one. */
@@ -158,7 +200,7 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 				await this._listModels(false);
 				break;
 			case 'send':
-				await this._send(message.text, message.images);
+				await this._send(message.draft);
 				break;
 			case 'stop':
 				await this._stop();
@@ -218,7 +260,31 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 				await this._dictate(message.action);
 				break;
 			case 'drop':
-				await this._readDropped(message.uris);
+				this._post({ type: 'dropped', ...await readDropped(message.uris, this._folder?.uri.fsPath) });
+				break;
+			case 'convert': {
+				const image = await convertDropped(message.file.name, message.file.data);
+				this._post({ type: 'dropped', images: image ? [image] : [], files: [], paths: [], refused: image ? [] : [message.file.name] });
+				break;
+			}
+			case 'findFiles': {
+				const folder = this._folder?.uri.fsPath;
+				const files = folder && this._mode !== 'chat' ? await this._projectFiles.list(folder) : [];
+				this._post({ type: 'files', query: message.query, paths: rankFiles(files, message.query, maxFoundFiles) });
+				break;
+			}
+			case 'undo':
+				await this._undo(message.id, message.files);
+				break;
+			case 'modelOrder':
+				await this._context.globalState.update(modelOrderKey, message.order);
+				this._postState();
+				break;
+			case 'language':
+				await this._configuration.update('language', message.code, vscode.ConfigurationTarget.Global);
+				break;
+			case 'openImage':
+				await this._openImage(message.image);
 				break;
 			case 'openFile':
 				await vscode.window.showTextDocument(vscode.Uri.file(message.path), { preview: true });
@@ -231,19 +297,64 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 		}
 	}
 
-	/** Files dragged from the explorer come as addresses, which the page cannot read. */
-	private async _readDropped(uris: readonly string[]): Promise<void> {
-		const images: IImage[] = [];
-		const paths: string[] = [];
-		for (const uri of uris.map(text => vscode.Uri.parse(text)).filter(uri => uri.scheme === 'file').slice(0, 20)) {
-			const mediaType = imageTypes[path.extname(uri.fsPath).toLowerCase()];
-			if (mediaType && (await fs.stat(uri.fsPath)).size <= maxImageSize) {
-				images.push({ mediaType, data: (await fs.readFile(uri.fsPath)).toString('base64') });
-			} else {
-				paths.push(vscode.workspace.asRelativePath(uri, false));
+	private async _openImage(image: IImage): Promise<void> {
+		const name = path.basename(image.name ?? '').replace(/\.[^.]*$|[<>:"|?*]/g, '') || vscode.l10n.t("Picture");
+		const directory = path.join(this._picturesDirectory, randomUUID());
+		const file = path.join(directory, `${name}.${image.mediaType === 'image/jpeg' ? 'jpg' : 'png'}`);
+		await fs.mkdir(directory, { recursive: true });
+		await fs.writeFile(file, Buffer.from(image.data, 'base64'));
+		await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(file));
+	}
+
+	/** Goes back to before a message of the user, and gives it back to be changed. */
+	private async _undo(id: string, files: boolean): Promise<void> {
+		await this._stop();
+		const index = this._items.findIndex(item => item.id === id);
+		const message = this._items[index];
+		if (message?.kind !== 'user') {
+			return;
+		}
+		const turns = new Set(this._items.slice(index).filter(item => item.kind === 'user').map(item => item.id));
+		if (files && !await this._restoreFiles(turns)) {
+			return;
+		}
+		const previous = this._items.slice(0, index).findLast(item => item.kind === 'user');
+		await this._fileHistory.merge(turns, previous?.id);
+		const harness = this._harness ??= await this._createHarness();
+		harness.undo(turns);
+		this._naming?.abort();
+		this._items = this._items.slice(0, index);
+		this._usage = undefined;
+		this._post({ type: 'transcript', items: this._items });
+		this._postState();
+		this._post({ type: 'draft', draft: { text: message.text, images: message.images, documents: message.documents ?? [] } });
+		if (this._items.length) {
+			await this._save();
+		} else {
+			await this._store.delete(this._conversationId);
+			this._reset();
+		}
+	}
+
+	/** Returns whether the files are as they were before these messages. */
+	private async _restoreFiles(turns: ReadonlySet<string>): Promise<boolean> {
+		const plan = await this._fileHistory.plan(turns);
+		const names = (list: readonly string[]) => list.map(file => vscode.workspace.asRelativePath(file, false)).join('\n');
+		const touched = new Set(plan.files.map(({ file }) => vscode.Uri.file(file).toString()));
+		const unsaved = vscode.workspace.textDocuments.filter(document => document.isDirty && touched.has(document.uri.toString()));
+		if (unsaved.length) {
+			void vscode.window.showWarningMessage(vscode.l10n.t("Save or close these files first, they have changes that are not saved:"), { modal: true, detail: names(unsaved.map(document => document.uri.fsPath)) });
+			return false;
+		}
+		if (plan.changedSince.length) {
+			const confirm = vscode.l10n.t("Undo Anyway");
+			const choice = await vscode.window.showWarningMessage(vscode.l10n.t("These files also changed after the agent. Those changes will be lost:"), { modal: true, detail: names(plan.changedSince) }, confirm);
+			if (choice !== confirm) {
+				return false;
 			}
 		}
-		this._post({ type: 'dropped', images, paths });
+		await this._fileHistory.restore(plan, turns);
+		return true;
 	}
 
 	private async _setMode(mode: PermissionMode): Promise<void> {
@@ -256,11 +367,18 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 		this._harness?.dispose();
 		this._harness = undefined;
 		this._session = undefined;
-		this._conversationId = randomUUID();
+		this._naming?.abort();
+		this._setConversation(randomUUID());
+		this._title = undefined;
 		this._items = [];
 		this._usage = undefined;
 		this._post({ type: 'transcript', items: [] });
 		this._postState();
+	}
+
+	private _setConversation(id: string): void {
+		this._conversationId = id;
+		this._fileHistory = new FileHistory(this._store.historyDirectory(id));
 	}
 
 	private async _openConversation(id: string): Promise<void> {
@@ -270,7 +388,8 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 		}
 		await this._stop();
 		this._reset();
-		this._conversationId = conversation.id;
+		this._setConversation(conversation.id);
+		this._title = conversation.title;
 		this._harnessId = conversation.harness;
 		this._items = [...conversation.items];
 		this._session = conversation.session;
@@ -317,14 +436,17 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 		}
 	}
 
-	private async _send(text: string, images: readonly IImage[]): Promise<void> {
+	private async _send(draft: IDraft): Promise<void> {
 		if (this._turn) {
 			return;
 		}
-		const giveBack = () => this._post({ type: 'draft', text, images });
+		const { text, images, documents } = draft;
+		const id = randomUUID();
+		const since = Date.now();
 		const abort = new AbortController();
 		let finish = () => { };
 		this._turn = { abort, done: new Promise<void>(resolve => finish = resolve) };
+		this._naming?.abort();
 		this._setActivity('reading');
 		let started = false;
 		try {
@@ -340,22 +462,37 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 			}
 			const harness = this._harness ??= await this._createHarness();
 			const folder = this._folder?.uri.fsPath;
-			this._show({ kind: 'user', id: randomUUID(), text, images });
+			const history = this._fileHistory;
+			this._show({ kind: 'user', id, text, images, documents, canUndo: true });
 			started = true;
 			const ready = await this._models.acquire(model.key, () => this._setActivity('loading'), abort.signal);
-			await harness.run({ text, images, model: ready, mode: () => this._mode, folder }, this._createSink(ready.contextLength), abort.signal);
+			const language = this._language === autoLanguage ? detectLanguage(text) : this._language;
+			await harness.run({
+				id, recap: () => this._recap(id), folder, language, model: ready, mode: () => this._mode,
+				text: await createPrompt(text, documents, this._mode === 'chat' ? undefined : folder, ready.contextLength),
+				images: model.seesImages ? [...images, ...documents.flatMap(document => document.pages)] : images,
+				beforeChange: file => history.before(id, file), afterChange: file => history.after(file),
+			}, this._createSink(ready.contextLength), abort.signal);
+			await this._checkLanguage(model.key, id, language);
+			if (!abort.signal.aborted) {
+				void this._name(ready.id, language);
+			}
 		} catch (error) {
 			if (!abort.signal.aborted) {
 				this._notice(toMessage(error), true);
 			}
 			if (!started) {
-				giveBack();
+				this._post({ type: 'draft', draft });
 			}
 		} finally {
 			if (abort.signal.aborted && started) {
 				this._notice(vscode.l10n.t("Stopped."), false);
 			}
 			this._turn = undefined;
+			const message = this._items.find((item): item is IUserItem => item.kind === 'user' && item.id === id);
+			if (message) {
+				this._show({ ...message, duration: Date.now() - since });
+			}
 			this._setActivity(undefined);
 			this._models.startIdleTimer();
 			if (started) {
@@ -363,6 +500,52 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 			}
 			finish();
 			void this._listModels(false);
+		}
+	}
+
+	/** The conversation before a message, without the work of the agent. */
+	private _recap(id: string): string {
+		return this._items.slice(0, this._items.findIndex(item => item.id === id))
+			.flatMap(item => item.kind === 'user' ? [`User: ${item.text}`] : item.kind === 'text' ? [`You: ${item.text}`] : []).join('\n\n').slice(-maxRecap);
+	}
+
+	/** What the agent wrote since a message. */
+	private _readAnswer(id: string): string {
+		return this._items.slice(this._items.findIndex(item => item.id === id)).map(item => item.kind === 'text' ? item.text : '').join('\n');
+	}
+
+	/** Remembers the models that do not answer in the language they are told, to warn about them. */
+	private async _checkLanguage(model: string, id: string, expected: string | undefined): Promise<void> {
+		const language = detectLanguage(this._readAnswer(id));
+		if (language && expected) {
+			const { [model]: known, ...others } = this._context.globalState.get<Record<string, string>>(otherLanguagesKey, {});
+			const other = language === expected ? undefined : language;
+			if (known !== other) {
+				await this._context.globalState.update(otherLanguagesKey, other ? { ...others, [model]: other } : others);
+				this._postState();
+			}
+		}
+	}
+
+	/** Lets the model name the conversation, once there is something to name. */
+	private async _name(model: string, language: string | undefined): Promise<void> {
+		const question = this._items.find((item): item is IUserItem => item.kind === 'user');
+		const answer = question && this._readAnswer(question.id).trim();
+		if (this._title || !question || !answer) {
+			return;
+		}
+		const naming = this._naming = new AbortController();
+		try {
+			const title = await createTitle(model, question.text || question.documents?.[0]?.name || '', answer, language, naming.signal);
+			if (title && !naming.signal.aborted) {
+				this._title = title;
+				this._postState();
+				if (!this._turn) {
+					await this._save();
+				}
+			}
+		} catch {
+			// The first words of the question are used until the next answer.
 		}
 	}
 
@@ -382,12 +565,16 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 	}
 
 	private async _save(): Promise<void> {
-		const question = this._items.find(item => item.kind === 'user');
-		const title = question?.kind === 'user' ? question.text.replace(/\s+/g, ' ').trim().substring(0, 80) : '';
 		await this._store.save({
-			id: this._conversationId, title: title || vscode.l10n.t("Picture"), date: Date.now(),
+			id: this._conversationId, title: this._shownTitle ?? vscode.l10n.t("Picture"), date: Date.now(),
 			harness: this._harnessId, items: this._items, session: this._harness?.save(),
 		});
+	}
+
+	/** Until the model finds a name, the first words. */
+	private get _shownTitle(): string | undefined {
+		const question = this._items.find((item): item is IUserItem => item.kind === 'user');
+		return this._title ?? (question?.text.replace(/\s+/g, ' ').trim().substring(0, 80) || undefined);
 	}
 
 	private _setActivity(kind: ActivityKind | undefined): void {
@@ -448,6 +635,10 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 		};
 	}
 
+	private get _dictationLanguage(): string {
+		return this._configuration.get<string>('dictationLanguage') || this._language;
+	}
+
 	private async _dictate(action: 'start' | 'stop' | 'cancel'): Promise<void> {
 		if (action === 'start') {
 			if (this._isRecording) {
@@ -461,7 +652,7 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 				}
 				await vscode.commands.executeCommand(microphone.start);
 				this._isRecording = true;
-				this._dictation.warmUp();
+				this._dictation.warmUp(this._dictationLanguage);
 				this._post({ type: 'dictation', state: 'recording' });
 			} catch (error) {
 				this._post({ type: 'dictation', state: 'idle' });
@@ -482,7 +673,7 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 		let text = '';
 		try {
 			const recording = await vscode.commands.executeCommand<string | undefined>(microphone.stop);
-			text = recording ? await this._dictation.transcribe(Buffer.from(recording, 'base64')) : '';
+			text = recording ? await this._dictation.transcribe(Buffer.from(recording, 'base64'), this._dictationLanguage) : '';
 			if (!text) {
 				void vscode.window.showInformationMessage(vscode.l10n.t("No speech was heard. Check which microphone your system uses."));
 			}
@@ -500,12 +691,12 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 <html>
 <head>
 	<meta charset="UTF-8">
-	<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: blob:; font-src data: ${webview.cspSource}; style-src ${webview.cspSource}; script-src 'nonce-${nonce}';">
+	<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: blob:; font-src data: blob: ${webview.cspSource}; style-src ${webview.cspSource}; script-src 'nonce-${nonce}' ${webview.cspSource};">
 	<meta name="viewport" content="width=device-width, initial-scale=1.0">
 	<link rel="stylesheet" href="${resource('codicon.css')}">
 	<link rel="stylesheet" href="${resource('panel.css')}">
 </head>
-<body>
+<body data-pdf="${resource('pdf.js')}">
 	<div id="app"></div>
 	<script type="application/json" id="strings">${strings}</script>
 	<script type="module" nonce="${nonce}" src="${resource('index.js')}"></script>

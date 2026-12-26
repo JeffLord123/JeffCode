@@ -3,12 +3,14 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import type { DictationState, HarnessId, IImage, IPanelState, ISystemStats, MessageFromPanel, MessageToPanel, PermissionMode } from '../src/protocol';
+import type { DictationState, HarnessId, IDocument, IDroppedFile, IImage, IPanelState, ISystemStats, MessageFromPanel, MessageToPanel, ModelOrder, PermissionMode } from '../src/protocol';
 import type { Strings } from '../src/strings';
 import { format, h, icon, iconButton } from './dom';
-import { readImage, toUrl } from './images';
+import { readFile } from './files';
+import { MentionList, writeMention } from './mentionList';
 import { closeMenu, toggleMenu } from './menu';
-import { Transcript } from './transcript';
+import { pictureButton, Transcript } from './transcript';
+import { openViewer } from './viewer';
 
 const vscode = acquireVsCodeApi();
 const strings = JSON.parse(document.getElementById('strings')!.textContent!) as Strings;
@@ -31,6 +33,10 @@ let state: IPanelState | undefined;
 let stats: ISystemStats | undefined;
 let dictation: DictationState = 'idle';
 let images: IImage[] = [];
+let documents: IDocument[] = [];
+/** How many files are being read or converted. */
+let reading = 0;
+let refused: readonly string[] = [];
 let historyAnchor: HTMLElement | undefined;
 
 function dropdown(className: string, onClick: (button: HTMLButtonElement) => void): { readonly button: HTMLButtonElement; readonly label: HTMLElement } {
@@ -44,15 +50,28 @@ function dropdown(className: string, onClick: (button: HTMLButtonElement) => voi
 }
 
 // The top: the model, the conversation and the counters.
-const model = dropdown('model', button => {
+const view = (pictures: readonly IImage[], index: number) => openViewer(pictures, index, strings, image => post({ type: 'openImage', image }));
+const title = h('h1', 'title');
+const model = dropdown('model', button => openModels(button));
+function openModels(button: HTMLButtonElement): void {
 	if (!state?.models?.length) {
 		post({ type: 'refreshModels' });
 		return;
 	}
 	const vram = stats?.gpu?.vramTotal;
+	const { modelOrder } = state;
+	const order = (id: ModelOrder, label: string) => ({
+		label, checked: id === modelOrder, run: () => {
+			post({ type: 'modelOrder', order: id });
+			state = state && { ...state, modelOrder: id };
+			closeMenu();
+			openModels(button);
+		}
+	});
 	toggleMenu(button, {
 		label: strings.chooseModel, search: { placeholder: strings.searchModels, noMatch: strings.noMatch },
-		items: [...state.models].sort((a, b) => Number(b.loaded) - Number(a.loaded) || a.name.localeCompare(b.name)).map(item => ({
+		tabs: { label: strings.sortModels, items: [order('size', strings.sortSize), order('name', strings.sortName)] },
+		items: [...state.models].sort((a, b) => (modelOrder === 'size' ? b.size - a.size : 0) || a.name.localeCompare(b.name)).map(item => ({
 			label: item.name, detail: item.description, checked: item.key === state?.model,
 			badges: [
 				...(item.loaded ? [{ icon: 'circle-filled', title: strings.inMemory }] : []),
@@ -63,7 +82,7 @@ const model = dropdown('model', button => {
 			run: () => post({ type: 'model', key: item.key }),
 		})),
 	});
-});
+}
 const freeButton = iconButton('debug-disconnect', strings.freeMemory, () => post({ type: 'freeMemory' }));
 const newButton = iconButton('add', strings.newConversation, () => {
 	post({ type: 'new' });
@@ -78,12 +97,21 @@ const historyButton = iconButton('history', strings.history, () => {
 	post({ type: 'listHistory' });
 });
 const statsRow = h('div', 'stats');
-const transcript = new Transcript(strings, post);
+const transcript = new Transcript(strings, post, view);
 const empty = h('div', 'empty');
-const activityText = h('span', 'activity-text');
-const activityTime = h('span', 'activity-time');
-const activity = h('div', 'activity', h('span', 'pulse'), activityText, activityTime);
+/** Tells what the agent does to screen readers; it is seen in the conversation. */
+const activityText = h('span', 'hidden-text');
 activityText.setAttribute('role', 'status');
+const language = dropdown('language', button => {
+	const { language: current, languages } = state ?? {};
+	toggleMenu(button, {
+		label: strings.language, note: strings.languageNote,
+		items: [...languages ?? [], { code: 'auto', name: strings.languageAuto }].map(item => ({
+			label: item.name, checked: item.code === current?.code, run: () => post({ type: 'language', code: item.code }),
+		})),
+	});
+});
+language.button.title = strings.language;
 const usage = h('div', 'usage');
 
 // The bottom: what to send.
@@ -96,7 +124,6 @@ input.placeholder = strings.placeholder;
 input.setAttribute('aria-label', strings.placeholder);
 const filePicker = h('input');
 filePicker.type = 'file';
-filePicker.accept = 'image/*';
 filePicker.multiple = true;
 filePicker.hidden = true;
 const attachButton = iconButton('add', strings.attach, () => filePicker.click());
@@ -117,13 +144,14 @@ const dictateButton = iconButton('mic', strings.dictate, () => {
 });
 const sendButton = iconButton('arrow-up', strings.send, () => state?.activity ? post({ type: 'stop' }) : send());
 sendButton.classList.add('send');
-const composer = h('div', 'composer', attachments, input,
+const mentions = new MentionList(input, strings.mentions, query => post({ type: 'findFiles', query }), () => renderComposer());
+const composer = h('div', 'composer', mentions.element, attachments, input,
 	h('div', 'composer-bar', attachButton, harness.button, mode.button, h('span', 'spacer'), dictateButton, sendButton));
 
 document.getElementById('app')!.append(
-	h('header', '', h('div', 'top', model.button, freeButton, newButton, historyButton), statsRow),
+	h('header', '', h('div', 'top', title, newButton, historyButton), h('div', 'top', model.button, freeButton), statsRow),
 	h('main', '', empty, transcript.element),
-	h('footer', '', h('div', 'status', activity, usage), hint, composer, filePicker),
+	h('footer', '', h('div', 'status', language.button, usage), activityText, hint, composer, filePicker),
 	h('div', 'drop', icon('file-media'), strings.dropHere));
 
 function gigabytes(bytes: number): string {
@@ -154,6 +182,9 @@ function renderState(): void {
 		return;
 	}
 	const busy = !!state.activity;
+	document.body.classList.toggle('claude', state.harness === 'claude');
+	title.textContent = title.title = state.title ?? strings.newConversation;
+	language.label.textContent = state.language.name ? format(strings.answersIn, state.language.name) : strings.answersAuto;
 	const selected = state.models?.find(item => item.key === state?.model);
 	model.label.textContent = selected?.name ?? (state.modelsError ? strings.connect : state.models ? strings.chooseModel : strings.loadingModels);
 	model.button.title = selected ? `${selected.name} · ${selected.description}` : state.modelsError ?? strings.chooseModel;
@@ -168,14 +199,12 @@ function renderState(): void {
 	empty.replaceChildren(h('h2', '', strings.emptyTitle), h('p', '', state.project ? format(strings.emptyProject, state.project) : strings.emptyNoProject),
 		...(state.modelsError ? [h('p', 'error-text', state.modelsError)] : []));
 
-	activity.classList.toggle('visible', busy);
+	transcript.setActivity(state.activity);
 	const activities = {
 		loading: strings.activityLoading, reading: strings.activityReading, thinking: strings.activityThinking,
 		writing: strings.activityWriting, running: strings.activityRunning, waiting: strings.activityWaiting,
 	};
 	activityText.textContent = state.activity ? activities[state.activity.kind] : '';
-	activity.classList.toggle('waiting', state.activity?.kind === 'waiting');
-	renderTime();
 	usage.textContent = state.usage ? [
 		format(strings.context, Math.min(100, Math.round(state.usage.contextTokens / state.usage.contextLength * 100))),
 		...(state.usage.tokensPerSecond ? [format(strings.speed, Math.round(state.usage.tokensPerSecond))] : []),
@@ -188,28 +217,25 @@ function renderState(): void {
 	renderComposer();
 }
 
-function renderTime(): void {
-	const seconds = state?.activity ? Math.floor((Date.now() - state.activity.since) / 1000) : 0;
-	activityTime.textContent = seconds ? `${seconds} s` : '';
-}
-
 function renderComposer(): void {
-	attachments.hidden = !images.length;
-	attachments.replaceChildren(...images.map(image => {
-		const picture = h('img');
-		picture.src = toUrl(image);
-		picture.alt = '';
-		return h('div', 'attachment', picture, iconButton('close', strings.removeImage, () => {
-			images = images.filter(other => other !== image);
-			renderComposer();
-			input.focus();
-		}));
+	attachments.hidden = !images.length && !documents.length;
+	const removable = (element: HTMLElement, remove: () => void) => h('div', 'attachment', element, iconButton('close', strings.removeAttachment, () => {
+		remove();
+		renderComposer();
+		input.focus();
 	}));
+	attachments.replaceChildren(
+		...images.map((image, index) => removable(pictureButton(image, strings.viewPicture, () => view(images, index)), () => images = images.filter(other => other !== image))),
+		...documents.map(document => removable(h('span', 'chip', icon(document.pages.length ? 'file-pdf' : 'file'), h('span', '', document.name)), () => documents = documents.filter(other => other !== document))));
 	const selected = state?.models?.find(item => item.key === state?.model);
 	const blind = images.length > 0 && !!selected && !selected.seesImages;
-	hint.classList.toggle('warning', blind && dictation === 'idle');
-	hint.textContent = dictation === 'recording' ? strings.listening : dictation === 'transcribing' ? strings.transcribing : blind ? strings.cannotSee : '';
-	sendButton.disabled = !state?.activity && (blind || !input.value.trim() && !images.length);
+	const scan = selected && !selected.seesImages ? documents.find(document => !document.text && document.pages.length) : undefined;
+	const warning = refused.length ? format(strings.refused, refused.join(', ')) : blind ? strings.cannotSee : scan ? format(strings.pictureOnly, scan.name)
+		: state?.otherLanguage ? format(strings.otherLanguage, state.otherLanguage) : '';
+	const progress = dictation === 'recording' ? strings.listening : dictation === 'transcribing' ? strings.transcribing : reading ? strings.readingFiles : '';
+	hint.classList.toggle('warning', !progress && !!warning);
+	hint.textContent = progress || warning;
+	sendButton.disabled = !state?.activity && (blind || reading > 0 || !input.value.trim() && !images.length && !documents.length);
 
 	const label = dictation === 'recording' ? strings.stopDictation : strings.dictate;
 	dictateButton.title = label;
@@ -227,9 +253,11 @@ function send(): void {
 	if (sendButton.disabled || state?.activity) {
 		return;
 	}
-	post({ type: 'send', text: input.value.trim(), images });
+	post({ type: 'send', draft: { text: input.value.trim(), images, documents } });
 	input.value = '';
 	images = [];
+	documents = [];
+	refused = [];
 	renderComposer();
 }
 
@@ -242,20 +270,32 @@ function insert(text: string): void {
 	renderComposer();
 }
 
-async function addFiles(files: Iterable<Blob>): Promise<void> {
-	let refused = false;
+async function addFiles(files: readonly File[]): Promise<void> {
+	refused = [];
+	reading += files.length;
+	renderComposer();
 	for (const file of files) {
 		try {
-			images.push(await readImage(file));
+			const result = await readFile(file);
+			if (result.kind === 'image') {
+				images = [...images, result.image];
+			} else if (result.kind === 'document') {
+				documents = [...documents, result.document];
+			} else {
+				reading++; // Until the extension answers.
+				post({ type: 'convert', file: result.file });
+			}
 		} catch {
-			refused = true;
+			refused = [...refused, file.name];
 		}
-	}
-	renderComposer();
-	if (refused) {
-		hint.textContent = strings.notAPicture;
+		reading--;
+		renderComposer();
 	}
 	input.focus();
+}
+
+function toFile({ name, data }: IDroppedFile, type?: string): File {
+	return new File([new Uint8Array(data)], name, { type });
 }
 
 input.addEventListener('input', renderComposer);
@@ -266,7 +306,7 @@ input.addEventListener('keydown', event => {
 	}
 });
 input.addEventListener('paste', event => {
-	const files = [...event.clipboardData?.files ?? []].filter(file => file.type.startsWith('image/'));
+	const files = [...event.clipboardData?.files ?? []];
 	if (files.length) {
 		event.preventDefault();
 		void addFiles(files);
@@ -288,27 +328,40 @@ window.addEventListener('keydown', event => {
 		post({ type: 'dictate', action: 'cancel' });
 	}
 });
-window.addEventListener('dragover', event => {
-	event.preventDefault();
-	document.body.classList.toggle('dropping', !!event.dataTransfer?.types.some(type => type === 'Files' || uriTypes.includes(type)));
-});
+
+// Files can be dropped anywhere. The page around this one makes the panel deaf to the mouse as soon
+// as a file comes over it, so that VS Code gets the drop instead: it must not hear about it.
+for (const type of ['dragenter', 'dragover', 'drop'] as const) {
+	window.addEventListener(type, event => {
+		event.preventDefault();
+		event.stopImmediatePropagation();
+		const accepted = !!event.dataTransfer?.types.some(kind => kind === 'Files' || uriTypes.includes(kind));
+		if (event.dataTransfer && type !== 'drop') {
+			event.dataTransfer.dropEffect = accepted ? 'copy' : 'none';
+		}
+		document.body.classList.toggle('dropping', accepted && type !== 'drop');
+		if (type === 'drop') {
+			readDrop(event);
+		}
+	}, true);
+}
 window.addEventListener('dragleave', event => {
 	if (!event.relatedTarget) {
 		document.body.classList.remove('dropping');
 	}
 });
-window.addEventListener('drop', event => {
-	event.preventDefault();
-	document.body.classList.remove('dropping');
+function readDrop(event: DragEvent): void {
 	const files = [...event.dataTransfer?.files ?? []];
 	const uris = uriTypes.map(type => event.dataTransfer?.getData(type)).find(text => !!text);
 	if (files.length) {
 		void addFiles(files);
 	} else if (uris) {
+		reading++;
+		refused = [];
+		renderComposer();
 		post({ type: 'drop', uris: uris.split(/\r?\n/).filter(uri => uri && !uri.startsWith('#')) });
 	}
-});
-setInterval(renderTime, 1000);
+}
 
 window.addEventListener('message', (event: MessageEvent<MessageToPanel>) => {
 	const message = event.data;
@@ -353,17 +406,28 @@ window.addEventListener('message', (event: MessageEvent<MessageToPanel>) => {
 			}
 			break;
 		case 'draft':
-			if (!input.value && !images.length) {
-				input.value = message.text;
-				images = [...message.images];
-				renderComposer();
-			}
+			// What was being written stays, after what comes back.
+			input.value = [message.draft.text, input.value].filter(text => !!text).join('\n\n');
+			images = [...message.draft.images, ...images];
+			documents = [...message.draft.documents, ...documents];
+			renderComposer();
+			input.focus();
+			break;
+		case 'files':
+			mentions.show(message.query, message.paths);
 			break;
 		case 'dropped':
 			if (message.paths.length) {
-				insert(message.paths.join(' '));
+				insert(message.paths.map(writeMention).join(' '));
 			}
-			void addFiles(message.images.map(image => new Blob([Uint8Array.from(atob(image.data), character => character.charCodeAt(0))], { type: image.mediaType })));
+			void addFiles([
+				...message.images.map(image => toFile({ name: image.name ?? '', data: Uint8Array.from(atob(image.data), character => character.charCodeAt(0)) }, image.mediaType)),
+				...message.files.map(file => toFile(file)),
+			]).then(() => {
+				reading--;
+				refused = [...refused, ...message.refused];
+				renderComposer();
+			});
 			break;
 		case 'focus':
 			input.focus();

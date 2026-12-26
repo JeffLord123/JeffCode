@@ -8,6 +8,7 @@ import * as path from 'path';
 import { createInterface } from 'readline';
 import * as vscode from 'vscode';
 import { IHarness, IReadyModel, ITurn, ITurnSink } from './harness';
+import { languageName, languageReminder } from './language';
 import { diffLines } from './lineDiff';
 import { IContentBlock } from './messages';
 import { needsApproval } from './policy';
@@ -37,6 +38,7 @@ interface IClaudeMessage {
 	readonly type: string;
 	readonly subtype?: string;
 	readonly session_id?: string;
+	readonly uuid?: string;
 	readonly event?: { readonly type: string; readonly content_block?: { readonly type: string }; readonly delta?: { readonly text?: string; readonly thinking?: string }; readonly usage?: { readonly input_tokens?: number; readonly output_tokens?: number; readonly cache_read_input_tokens?: number } };
 	readonly message?: { readonly content?: string | readonly IContentBlock[] };
 	readonly is_error?: boolean;
@@ -44,6 +46,17 @@ interface IClaudeMessage {
 	readonly errors?: readonly string[];
 	readonly request_id?: string;
 	readonly request?: { readonly subtype: string; readonly tool_name?: string; readonly input?: object; readonly tool_use_id?: string };
+}
+
+/** What is kept of a conversation; the first version only kept the id of the session. */
+interface ISession {
+	readonly id: string | undefined;
+	/** The last message of Claude Code. */
+	readonly last: string | undefined;
+	/** The message to go on from, when those after it were undone. */
+	readonly resumeAt: string | undefined;
+	/** The last message of Claude Code before each message of the user. */
+	readonly turns: readonly { readonly id: string; readonly before: string | undefined }[];
 }
 
 function describeTool(id: string, name: string, input: object, folder: string): IToolView {
@@ -71,18 +84,29 @@ function readResult(content: string | readonly IContentBlock[] | undefined): str
 /** Runs Claude Code in the background, on a local model, and shows what it does in the panel. */
 export class ClaudeHarness implements IHarness {
 
-	private _sessionId: string | undefined;
+	private _session: ISession;
 	private _process: ChildProcess | undefined;
 	/** What the process was started with: another model or folder needs another one. */
 	private _startedWith = '';
 	private _listener: ((message: IClaudeMessage) => void) | undefined;
 
 	constructor(private readonly _claude: IClaudeCode, saved: unknown) {
-		this._sessionId = typeof saved === 'string' ? saved : undefined;
+		const id = typeof saved === 'string' ? saved : undefined;
+		this._session = saved && !id ? saved as ISession : { id, last: undefined, resumeAt: undefined, turns: [] };
 	}
 
-	save(): unknown {
-		return this._sessionId;
+	save(): ISession {
+		return this._session;
+	}
+
+	undo(ids: ReadonlySet<string>): void {
+		const { turns } = this._session;
+		const index = turns.findIndex(turn => ids.has(turn.id));
+		if (index >= 0) {
+			this.dispose(); // Only a new process can go back.
+			const last = turns[index].before;
+			this._session = { id: last && this._session.id, last, resumeAt: last, turns: turns.slice(0, index) };
+		}
 	}
 
 	dispose(): void {
@@ -92,9 +116,25 @@ export class ClaudeHarness implements IHarness {
 		}
 	}
 
-	run(turn: ITurn, sink: ITurnSink, signal: AbortSignal): Promise<void> {
+	async run(turn: ITurn, sink: ITurnSink, signal: AbortSignal): Promise<void> {
+		const { resumeAt } = this._session;
+		try {
+			await this._run(turn, sink, signal);
+		} catch (error) {
+			if (!resumeAt || !(error instanceof Error) || !/No message found/i.test(error.message)) {
+				throw error;
+			}
+			// It summarized the session since then, and cannot go back to before that: starts again with what was said.
+			this.dispose();
+			this._session = { id: undefined, last: undefined, resumeAt: undefined, turns: this._session.turns.filter(({ id }) => id !== turn.id) };
+			await this._run({ ...turn, text: `<conversation_until_now>\n${turn.recap()}\n</conversation_until_now>\n\n${turn.text}` }, sink, signal);
+		}
+	}
+
+	private _run(turn: ITurn, sink: ITurnSink, signal: AbortSignal): Promise<void> {
 		const folder = turn.folder ?? this._claude.emptyFolder;
 		const child = this._start(turn, folder);
+		this._session = { ...this._session, turns: [...this._session.turns, { id: turn.id, before: this._session.last }] };
 		const shown = new Map<string, IToolView>();
 		const show = (view: IToolView) => {
 			shown.set(view.id, view);
@@ -134,8 +174,12 @@ export class ClaudeHarness implements IHarness {
 			signal.addEventListener('abort', stop);
 
 			this._listener = message => {
-				if (message.type === 'assistant' || message.type === 'result') {
-					this._sessionId = message.session_id || this._sessionId; // Before that, there is nothing to come back to.
+				if (message.type === 'assistant' || message.type === 'result' && !message.is_error) {
+					// Before that, there is nothing to come back to.
+					this._session = {
+						...this._session, id: message.session_id || this._session.id, resumeAt: undefined,
+						last: message.type === 'assistant' && message.uuid || this._session.last,
+					};
 				}
 				switch (message.type) {
 					case 'stream_event': {
@@ -173,6 +217,9 @@ export class ClaudeHarness implements IHarness {
 							const view = block.type === 'tool_result' && block.tool_use_id ? shown.get(block.tool_use_id) : undefined;
 							if (view && view.status !== 'denied') {
 								show({ ...view, status: block.is_error ? 'failed' : 'done', output: view.diff && !block.is_error ? undefined : readResult(block.content) });
+								if (view.diff && view.file && !block.is_error) {
+									turn.afterChange(view.file).catch(() => { /* Undoing asks before it replaces this file. */ });
+								}
 							}
 						}
 						break;
@@ -189,7 +236,7 @@ export class ClaudeHarness implements IHarness {
 				type: 'user', session_id: '', parent_tool_use_id: null, message: {
 					role: 'user', content: [
 						...turn.images.map(image => ({ type: 'image', source: { type: 'base64', media_type: image.mediaType, data: image.data } })),
-						{ type: 'text', text: turn.text || 'Look at this picture.' },
+						{ type: 'text', text: `${turn.text || 'Look at this picture.'}${turn.language ? `\n\n[${languageReminder(turn.language)}]` : ''}` },
 					]
 				}
 			});
@@ -217,8 +264,11 @@ export class ClaudeHarness implements IHarness {
 				show({ ...view, status: 'asking' });
 				allowed = await sink.ask(view);
 			}
+			if (allowed && isChange && view.file && !signal.aborted) {
+				await turn.beforeChange(view.file);
+			}
 		} catch {
-			// Without an answer, the tool is not used.
+			allowed = false; // Without an answer, or a way back, the tool is not used.
 		}
 		if (signal.aborted) {
 			allowed = false;
@@ -247,7 +297,11 @@ export class ClaudeHarness implements IHarness {
 			'--print', '--verbose', '--input-format', 'stream-json', '--output-format', 'stream-json', '--include-partial-messages',
 			'--permission-prompt-tool', 'stdio', '--permission-mode', 'default', '--model', turn.model.id,
 			'--strict-mcp-config', '--setting-sources', 'project,local', '--tools', chat ? '' : tools.join(','),
-			...(this._sessionId ? ['--resume', this._sessionId] : []),
+			// Whatever the project allows, changes are asked for: it is when they are kept to be undone.
+			'--settings', JSON.stringify({ permissions: { ask: ['Edit', 'Write'] } }),
+			...(turn.language ? ['--append-system-prompt', `Always write to the user in ${languageName(turn.language, 'en')}, even when the files are in another language.`] : []),
+			...(this._session.id ? ['--resume', this._session.id] : []),
+			...(this._session.id && this._session.resumeAt ? ['--resume-session-at', this._session.resumeAt] : []),
 		], { cwd: folder, env: createEnvironment(turn.model, this._claude), windowsHide: true, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'ignore'] });
 		child.on('error', () => child.emit('exit', 1, null));
 		child.on('exit', () => {

@@ -19,6 +19,8 @@ export interface IMenuOptions {
 	readonly label: string;
 	readonly items: readonly IMenuItem[];
 	readonly note?: string;
+	/** Choices about the list itself, above it. */
+	readonly tabs?: { readonly label: string; readonly items: readonly { readonly label: string; readonly checked: boolean; run(): void }[] };
 	/** Shows a field to look for an item, with its placeholder and what to say when nothing matches. */
 	readonly search?: { readonly placeholder: string; readonly noMatch: string };
 	readonly empty?: string;
@@ -49,6 +51,18 @@ function openMenu(anchor: HTMLElement, options: IMenuOptions): void {
 		search.placeholder = options.search.placeholder;
 		search.setAttribute('aria-label', options.search.placeholder);
 		menu.append(search);
+	}
+	if (options.tabs) {
+		const tabs = h('div', 'menu-tabs', ...options.tabs.items.map(item => {
+			const button = h('button', 'menu-tab', item.label);
+			button.type = 'button';
+			button.setAttribute('aria-pressed', String(item.checked));
+			button.addEventListener('click', () => item.run());
+			return button;
+		}));
+		tabs.setAttribute('role', 'group');
+		tabs.setAttribute('aria-label', options.tabs.label);
+		menu.append(tabs);
 	}
 	menu.append(list);
 	if (options.note) {

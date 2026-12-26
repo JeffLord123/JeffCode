@@ -60,7 +60,8 @@ function request<T>(method: 'GET' | 'POST', route: string, body?: object, timeou
 	return new Promise<T>((resolve, reject) => {
 		const payload = body && JSON.stringify(body);
 		const req = http.request({
-			host, port, method, path: route, timeout,
+			// A connection that is used again keeps its short idle timeout, which would stop a model being loaded.
+			host, port, method, path: route, timeout, agent: false,
 			headers: payload ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {},
 		}, res => {
 			const chunks: Buffer[] = [];

@@ -41,6 +41,12 @@ export class ConversationStore {
 
 	async delete(id: string): Promise<void> {
 		await fs.rm(this._file(id), { force: true });
+		await fs.rm(this.historyDirectory(id), { recursive: true, force: true });
+	}
+
+	/** Where the files of the project are kept as they were before a conversation, see `FileHistory`. */
+	historyDirectory(id: string): string {
+		return path.join(this._directory, 'files', path.basename(id));
 	}
 
 	/** The latest first; those beyond the limit are deleted. */
