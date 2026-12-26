@@ -8,21 +8,23 @@ import { promises as fs } from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { AdapterServer } from './adapterServer';
-import { convertDropped, createPrompt, ProjectFiles, readDropped } from './attachments';
+import { checkMentions, convertDropped, createPrompt, openMention, ProjectFiles, readDropped } from './attachments';
 import { ClaudeHarness } from './claudeHarness';
 import { ConversationStore } from './conversationStore';
 import { Dictation } from './dictation';
 import { FileHistory } from './fileHistory';
-import { IHarness, ITurnSink } from './harness';
+import { IHarness, ITurnSink, IWorkspace } from './harness';
 import { autoLanguage, detectLanguage, languageCodes, languageName, readSystemLanguage } from './language';
 import { ILocalModel, listModels, lmStudioUrl, startServer } from './lmStudio';
-import { rankFiles } from './mentions';
+import { findMentions, rankFiles } from './mentions';
 import { ModelHolder } from './modelHolder';
 import { ModelLeases } from './modelLeases';
 import { NativeHarness } from './nativeHarness';
-import { ActivityKind, ApprovalAnswer, HarnessId, IActivity, IDraft, IImage, IPanelState, IUsage, IUserItem, MessageFromPanel, MessageToPanel, ModelOrder, PermissionMode, TranscriptItem } from './protocol';
+import { ActivityKind, ApprovalAnswer, CountersView, HarnessId, IActivity, IDraft, IImage, IModelSettingsView, IPanelState, ISettingsChange, IUsage, IUserItem, MessageFromPanel, MessageToPanel, ModelOrder, PermissionMode, TranscriptItem } from './protocol';
 import { getStrings } from './strings';
-import { SystemStats } from './systemStats';
+import { IAgentLoad, readVram, SystemStats } from './systemStats';
+import { MemoryNeeds, guessNeed } from './memoryNeeds';
+import { ModelSettings } from './modelSettings';
 import { createTitle } from './titles';
 
 export const viewId = 'jeffcode.localAgent.view';
@@ -31,10 +33,13 @@ const lastModelKey = 'lastModel';
 const harnessKey = 'harness';
 const modeKey = 'mode';
 const modelOrderKey = 'modelOrder';
+const countersKey = 'counters';
 /** The language each model last answered in, for those that do not follow the one they are told. */
 const otherLanguagesKey = 'otherLanguages';
 const maxFoundFiles = 30;
 const maxRecap = 20_000;
+/** The speed is shown again after this many ms while the model writes. */
+const speedInterval = 500;
 /** Commands of the workbench, which can use the microphone; webviews cannot. */
 const microphone = { start: '_jeffcode.microphone.start', stop: '_jeffcode.microphone.stop', cancel: '_jeffcode.microphone.cancel' };
 
@@ -50,7 +55,9 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 	private readonly _models: ModelHolder;
 	private readonly _dictation: Dictation;
 	private readonly _store: ConversationStore;
-	private readonly _stats = new SystemStats(stats => this._post({ type: 'stats', stats }));
+	private readonly _stats = new SystemStats(() => this._agentLoad, stats => this._post({ type: 'stats', stats }));
+	private readonly _settings: ModelSettings;
+	private readonly _needs: MemoryNeeds;
 	private _view: vscode.WebviewView | undefined;
 
 	private _installed: readonly ILocalModel[] | undefined;
@@ -78,7 +85,9 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 
 	constructor(private readonly _context: vscode.ExtensionContext) {
 		const storage = _context.globalStorageUri.fsPath;
-		this._models = new ModelHolder(new ModelLeases(path.join(storage, 'leases')), () => this._postState());
+		this._models = new ModelHolder(new ModelLeases(path.join(storage, 'leases')), readVram, () => this._postState());
+		this._settings = new ModelSettings(_context.globalState);
+		this._needs = new MemoryNeeds(_context.globalState, () => this._postState());
 		this._dictation = new Dictation(path.join(storage, 'dictation'));
 		this._store = new ConversationStore(path.join((_context.storageUri ?? _context.globalStorageUri).fsPath, 'conversations'));
 		this._fileHistory = new FileHistory(this._store.historyDirectory(this._conversationId));
@@ -91,7 +100,7 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 		this._harnessId = _context.globalState.get<HarnessId>(harnessKey, 'jeffcode');
 		this._mode = _context.workspaceState.get<PermissionMode>(modeKey, 'ask');
 		this._disposables.push(
-			this._adapter, this._stats, this._dictation,
+			this._adapter, this._stats, this._dictation, this._needs,
 			vscode.workspace.onDidChangeWorkspaceFolders(() => this._postState()),
 			vscode.workspace.onDidChangeConfiguration(event => event.affectsConfiguration('jeffcode.localAgent') && this._postState()),
 		);
@@ -148,6 +157,10 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 	private _postState(): void {
 		const toView = (code: string) => ({ code, name: code === autoLanguage ? '' : languageName(code, vscode.env.language) });
 		const otherLanguage = this._model && this._context.globalState.get<Record<string, string>>(otherLanguagesKey)?.[this._model];
+		const settings = this._modelSettings;
+		if (this._model && settings) {
+			this._needs.ask([{ model: this._model, ...settings }]);
+		}
 		const state: IPanelState = {
 			title: this._shownTitle,
 			modelOrder: this._context.globalState.get<ModelOrder>(modelOrderKey, 'size'),
@@ -156,6 +169,7 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 			otherLanguage: otherLanguage && otherLanguage !== this._language ? languageName(otherLanguage, vscode.env.language) : undefined,
 			models: this._installed?.map(model => ({
 				key: model.key, name: model.name, size: model.size, seesImages: model.seesImages, usesTools: model.usesTools, loaded: model.loaded.length > 0,
+				need: this._needs.get({ model: model.key, ...this._settings.get(model, this._harnessId) }) ?? guessNeed(model.size),
 				description: [model.parameters, model.quantization, vscode.l10n.t("{0} GB", (model.size / 1e9).toFixed(1))].filter(part => !!part).join(' · '),
 			})),
 			modelsError: this._modelsError,
@@ -166,8 +180,107 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 			activity: this._activity,
 			usage: this._usage,
 			holdsModel: this._models.isHolding,
+			settings, internet: this._internet,
+			counters: this._context.globalState.get<CountersView>(countersKey, 'graphs'),
+			freeAfter: this._configuration.get<number>('freeMemoryAfter', 15),
+			dictationLanguage: this._configuration.get<string>('dictationLanguage', ''),
 		};
 		this._post({ type: 'state', state });
+	}
+
+	private get _modelSettings(): IModelSettingsView | undefined {
+		const model = this._installed?.find(candidate => candidate.key === this._model);
+		return model && this._settings.get(model, this._harnessId);
+	}
+
+	/** Whether the user lets the agent look on the web; a project cannot turn it on. */
+	private get _internet(): boolean {
+		return this._configuration.get<boolean>('internet', false);
+	}
+
+	/** Whether the agent can look at the project by itself. */
+	private get _canRead(): boolean {
+		return this._mode !== 'chat';
+	}
+
+	private get _agentLoad(): IAgentLoad {
+		const { held } = this._models;
+		const vram = held && (held.vram || this._installed?.filter(model => model.key === held.key).map(model => this._needs.get({ model: model.key, ...this._settings.get(model, this._harnessId) })?.gpu ?? 0)[0]);
+		const kind = this._activity?.kind;
+		const isWorking = this._adapter.isBusy || !!this._naming || kind === 'reading' || kind === 'thinking' || kind === 'writing' || kind === 'compacting';
+		return { vram: vram ?? 0, holdsModel: !!held, isWorking };
+	}
+
+	private async _configure(change: ISettingsChange): Promise<void> {
+		const { contextLength, gpu, effort, internet, counters, freeAfter, dictationLanguage } = change;
+		const update = (key: string, value: boolean | number | string) => this._configuration.update(key, value, vscode.ConfigurationTarget.Global);
+		if (this._model) {
+			// The model is loaded again with them for the next message.
+			await this._settings.change(this._model, {
+				...(contextLength === undefined ? {} : { contextLength }), ...(effort === undefined ? {} : { effort }),
+				...(gpu === undefined ? {} : { gpu: gpu === 'auto' ? undefined : gpu }),
+			});
+		}
+		if (internet !== undefined) {
+			await update('internet', internet);
+		}
+		if (freeAfter !== undefined) {
+			await update('freeMemoryAfter', freeAfter);
+		}
+		if (dictationLanguage !== undefined) {
+			await update('dictationLanguage', dictationLanguage);
+		}
+		if (counters) {
+			await this._context.globalState.update(countersKey, counters);
+		}
+		this._postState();
+	}
+
+	private _createWorkspace(model: IWorkspace['model'], language: string | undefined): IWorkspace {
+		return { model, language, folder: this._folder?.uri.fsPath, mode: () => this._mode, internet: () => this._internet, effort: this._modelSettings?.effort };
+	}
+
+	private async _postContext(): Promise<void> {
+		const contextLength = this._usage?.contextLength ?? this._modelSettings?.contextLength ?? 0;
+		this._post({ type: 'context', context: { contextLength, parts: await this._harness?.describeContext(contextLength) ?? [], canCompact: !this._turn && this._items.some(item => item.kind === 'text') } });
+	}
+
+	private async _compact(): Promise<void> {
+		const { _model: model, _modelSettings: settings } = this;
+		if (this._turn || !model || !settings || !this._items.length) {
+			return;
+		}
+		const abort = new AbortController();
+		let finish = () => { };
+		this._turn = { abort, done: new Promise<void>(resolve => finish = resolve) };
+		this._naming?.abort();
+		this._setActivity('compacting');
+		try {
+			const harness = this._harness ??= await this._createHarness();
+			const ready = await this._models.acquire(model, settings, () => this._setActivity('loading'), abort.signal);
+			await harness.compact(this._createWorkspace(ready, this._language === autoLanguage ? undefined : this._language), this._createSink(ready.contextLength), abort.signal);
+			if (!abort.signal.aborted) {
+				const before = this._usage?.contextTokens;
+				const parts = await harness.describeContext(ready.contextLength);
+				const contextTokens = parts?.filter(({ kind }) => kind !== 'free' && kind !== 'reserved').reduce((sum, { tokens }) => sum + tokens, 0);
+				this._usage = contextTokens === undefined ? undefined : { contextTokens, contextLength: ready.contextLength, tokensPerSecond: this._usage?.tokensPerSecond };
+				const count = (tokens: number) => tokens.toLocaleString(vscode.env.language);
+				this._notice(before && contextTokens !== undefined && contextTokens < before
+					? vscode.l10n.t("The conversation was summarized for the model: {0} tokens instead of {1}. You still see all of it here.", count(contextTokens), count(before))
+					: vscode.l10n.t("The conversation was summarized for the model. You still see all of it here."), false);
+			}
+		} catch (error) {
+			if (!abort.signal.aborted) {
+				this._notice(toMessage(error), true);
+			}
+		} finally {
+			this._turn = undefined;
+			this._setActivity(undefined);
+			this._models.startIdleTimer();
+			await this._save().catch(() => { /* The conversation goes on, it is only missing from the history. */ });
+			finish();
+			await this._postContext();
+		}
 	}
 
 	/** The language of the answers: the one that was chosen, or the one of the system. */
@@ -269,12 +382,37 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 			}
 			case 'findFiles': {
 				const folder = this._folder?.uri.fsPath;
-				const files = folder && this._mode !== 'chat' ? await this._projectFiles.list(folder) : [];
-				this._post({ type: 'files', query: message.query, paths: rankFiles(files, message.query, maxFoundFiles) });
+				const files = folder ? await this._projectFiles.list(folder) : [];
+				this._post({ type: 'files', query: message.query, paths: rankFiles(files, message.query, maxFoundFiles, this._canRead) });
 				break;
 			}
+			case 'checkMentions':
+				this._post({ type: 'mentions', asked: message.paths, found: await checkMentions(message.paths, this._folder?.uri.fsPath, this._canRead) });
+				break;
+			case 'attachFile': {
+				const folder = this._folder;
+				this._post({ type: 'dropped', ...await readDropped(folder ? [vscode.Uri.joinPath(folder.uri, message.path).toString()] : [], folder?.uri.fsPath) });
+				break;
+			}
+			case 'openMention':
+				if (this._folder) {
+					await openMention(this._folder.uri.fsPath, message.path);
+				}
+				break;
 			case 'undo':
 				await this._undo(message.id, message.files);
+				break;
+			case 'configure':
+				await this._configure(message.change);
+				break;
+			case 'measureModels':
+				this._needs.ask(this._installed?.map(model => ({ model: model.key, ...this._settings.get(model, this._harnessId) })) ?? []);
+				break;
+			case 'readContext':
+				await this._postContext();
+				break;
+			case 'compact':
+				await this._compact();
 				break;
 			case 'modelOrder':
 				await this._context.globalState.update(modelOrderKey, message.order);
@@ -463,19 +601,20 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 			const harness = this._harness ??= await this._createHarness();
 			const folder = this._folder?.uri.fsPath;
 			const history = this._fileHistory;
-			this._show({ kind: 'user', id, text, images, documents, canUndo: true });
+			const mentions = await checkMentions(findMentions(text), folder, this._canRead);
+			this._show({ kind: 'user', id, text, images, documents, mentions, canUndo: true });
 			started = true;
-			const ready = await this._models.acquire(model.key, () => this._setActivity('loading'), abort.signal);
+			const ready = await this._models.acquire(model.key, this._settings.get(model, this._harnessId), () => this._setActivity('loading'), abort.signal);
 			const language = this._language === autoLanguage ? detectLanguage(text) : this._language;
 			await harness.run({
-				id, recap: () => this._recap(id), folder, language, model: ready, mode: () => this._mode,
-				text: await createPrompt(text, documents, this._mode === 'chat' ? undefined : folder, ready.contextLength),
+				...this._createWorkspace(ready, language), id, recap: () => this._recap(id),
+				text: await createPrompt(text, documents, folder, ready.contextLength, this._canRead),
 				images: model.seesImages ? [...images, ...documents.flatMap(document => document.pages)] : images,
 				beforeChange: file => history.before(id, file), afterChange: file => history.after(file),
 			}, this._createSink(ready.contextLength), abort.signal);
 			await this._checkLanguage(model.key, id, language);
 			if (!abort.signal.aborted) {
-				void this._name(ready.id, language);
+				void this._name(ready.id, language, model.efforts.length > 0);
 			}
 		} catch (error) {
 			if (!abort.signal.aborted) {
@@ -528,7 +667,7 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 	}
 
 	/** Lets the model name the conversation, once there is something to name. */
-	private async _name(model: string, language: string | undefined): Promise<void> {
+	private async _name(model: string, language: string | undefined, canThink: boolean): Promise<void> {
 		const question = this._items.find((item): item is IUserItem => item.kind === 'user');
 		const answer = question && this._readAnswer(question.id).trim();
 		if (this._title || !question || !answer) {
@@ -536,7 +675,7 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 		}
 		const naming = this._naming = new AbortController();
 		try {
-			const title = await createTitle(model, question.text || question.documents?.[0]?.name || '', answer, language, naming.signal);
+			const title = await createTitle(model, question.text || question.documents?.[0]?.name || '', answer, language, canThink, naming.signal);
 			if (title && !naming.signal.aborted) {
 				this._title = title;
 				this._postState();
@@ -546,6 +685,10 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 			}
 		} catch {
 			// The first words of the question are used until the next answer.
+		} finally {
+			if (this._naming === naming) {
+				this._naming = undefined;
+			}
 		}
 	}
 
@@ -561,7 +704,7 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 		}
 		const emptyFolder = path.join(this._context.globalStorageUri.fsPath, 'no-project');
 		await fs.mkdir(emptyFolder, { recursive: true });
-		return new ClaudeHarness({ file, url: await this._adapter.start(), token: this._adapter.token, emptyFolder }, this._session);
+		return new ClaudeHarness({ file, url: await this._adapter.start(), token: this._adapter.token, emptyFolder, setEffort: effort => this._adapter.effort = effort }, this._session);
 	}
 
 	private async _save(): Promise<void> {
@@ -609,9 +752,28 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 	}
 
 	private _createSink(contextLength: number): ITurnSink {
+		// Models write about one token at a time, which tells their speed until they give it.
+		let count = 0;
+		let since = 0;
+		let shown = 0;
+		const measure = () => {
+			const now = Date.now();
+			if (!count++) {
+				since = shown = now;
+			} else if (now - shown >= speedInterval) {
+				shown = now;
+				this._post({ type: 'speed', tokensPerSecond: (count - 1) / (now - since) * 1000 });
+			}
+		};
 		return {
-			text: text => this._append('text', text),
-			thinking: text => this._append('thinking', text),
+			text: text => {
+				measure();
+				this._append('text', text);
+			},
+			thinking: text => {
+				measure();
+				this._append('thinking', text);
+			},
 			tool: tool => this._show({ kind: 'tool', id: tool.id, tool }),
 			ask: tool => new Promise<boolean>(resolve => {
 				if (this._turn?.abort.signal.aborted) {
@@ -628,7 +790,9 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 			}),
 			activity: kind => this._setActivity(kind),
 			usage: (contextTokens, tokensPerSecond) => {
-				this._usage = { contextTokens, contextLength, tokensPerSecond };
+				count = 0;
+				// Answers of a few words are too short to be timed.
+				this._usage = { contextTokens, contextLength, tokensPerSecond: tokensPerSecond ?? this._usage?.tokensPerSecond };
 				this._postState();
 			},
 			notice: (text, error) => this._notice(text, error),

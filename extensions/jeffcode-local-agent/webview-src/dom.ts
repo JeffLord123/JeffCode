@@ -30,7 +30,38 @@ export function iconButton(name: string, label: string, onClick: () => void): HT
 	return button;
 }
 
-/** Replaces `{0}` in a translated text. */
-export function format(text: string, value: string | number): string {
-	return text.replace('{0}', () => String(value));
+/** Replaces `{0}`, `{1}` and so on in a translated text. */
+export function format(text: string, ...values: readonly (string | number)[]): string {
+	return text.replace(/\{(?<index>\d)\}/g, (match, index) => String(values[Number(index)] ?? match));
+}
+
+/** Creates a part of a drawing. */
+export function svg<K extends keyof SVGElementTagNameMap>(tag: K, attributes: Readonly<Record<string, string | number>>, ...children: readonly SVGElement[]): SVGElementTagNameMap[K] {
+	const element = document.createElementNS('http://www.w3.org/2000/svg', tag);
+	for (const [name, value] of Object.entries(attributes)) {
+		element.setAttribute(name, String(value));
+	}
+	element.append(...children);
+	return element;
+}
+
+/** Bytes in GB, with a decimal while it matters. */
+export function gigabytes(bytes: number): string {
+	const value = bytes / 1024 ** 3;
+	return value.toFixed(value < 100 ? 1 : 0);
+}
+
+/** A row of choices, one of which is pressed. */
+export function segments<T extends string>(label: string, items: readonly { readonly id: T; readonly label: string; readonly title?: string }[], current: T | undefined, onChoose: (id: T) => void): HTMLElement {
+	const group = h('div', 'segments', ...items.map(item => {
+		const button = h('button', 'segment', item.label);
+		button.type = 'button';
+		button.title = item.title ?? item.label;
+		button.setAttribute('aria-pressed', String(item.id === current));
+		button.addEventListener('click', () => onChoose(item.id));
+		return button;
+	}));
+	group.setAttribute('role', 'group');
+	group.setAttribute('aria-label', label);
+	return group;
 }

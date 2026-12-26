@@ -14,6 +14,7 @@ export function toolLabel(action: ToolAction): string {
 		case 'edit': return vscode.l10n.t("Edit");
 		case 'write': return vscode.l10n.t("Write");
 		case 'command': return vscode.l10n.t("Run");
+		case 'web': return vscode.l10n.t("Web");
 		case 'other': return vscode.l10n.t("Tool");
 	}
 }

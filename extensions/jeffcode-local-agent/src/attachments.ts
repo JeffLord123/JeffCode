@@ -166,6 +166,52 @@ export class ProjectFiles {
 	}
 }
 
+/** Finds a file or a folder of the project that is mentioned; those outside of it are not given. */
+async function resolveMention(folder: string, mention: string): Promise<{ readonly file: string; readonly isFolder: boolean; readonly size: number } | undefined> {
+	try {
+		const file = path.resolve(folder, mention);
+		const relative = path.relative(await fs.realpath(folder), await fs.realpath(file));
+		if (relative.startsWith('..') || path.isAbsolute(relative)) {
+			return undefined;
+		}
+		const stat = await fs.stat(file);
+		return stat.isFile() || stat.isDirectory() ? { file, isFolder: stat.isDirectory(), size: stat.size } : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** Opens a file that is mentioned, or shows its folder in the explorer. */
+export async function openMention(folder: string, mention: string): Promise<void> {
+	const found = await resolveMention(folder, mention);
+	if (found) {
+		await vscode.commands.executeCommand(found.isFolder ? 'revealInExplorer' : 'vscode.open', vscode.Uri.file(found.file));
+	}
+}
+
+/**
+ * Keeps the mentions the agent will understand.
+ * @param canRead whether it can look at the project by itself: if not, a folder tells it nothing.
+ */
+export async function checkMentions(mentions: readonly string[], folder: string | undefined, canRead: boolean): Promise<string[]> {
+	const found = await Promise.all(mentions.map(async mention => {
+		const result = folder && await resolveMention(folder, mention);
+		return !!result && (canRead || !result.isFolder);
+	}));
+	return mentions.filter((_, index) => found[index]);
+}
+
+/** Reads the start of a file, which may be much larger than what is needed. */
+async function readStart(file: string, length: number): Promise<Buffer> {
+	const handle = await fs.open(file);
+	try {
+		const { buffer, bytesRead } = await handle.read(Buffer.alloc(length), 0, length, 0);
+		return buffer.subarray(0, bytesRead);
+	} finally {
+		await handle.close();
+	}
+}
+
 function wrap(tag: string, name: string, text: string): string {
 	return `<${tag} name="${name.replace(/"/g, '\'')}">\n${text}\n</${tag}>`;
 }
@@ -173,8 +219,9 @@ function wrap(tag: string, name: string, text: string): string {
 /**
  * What the model reads: the documents and the files mentioned with `@`, then the message. They take
  * half of what the model can keep in mind at most.
+ * @param canRead whether the agent can read the rest of a long file by itself.
  */
-export async function createPrompt(text: string, documents: readonly IDocument[], folder: string | undefined, contextLength: number): Promise<string> {
+export async function createPrompt(text: string, documents: readonly IDocument[], folder: string | undefined, contextLength: number, canRead: boolean): Promise<string> {
 	let room = contextLength * 3 / 2;
 	const parts: string[] = [];
 	const add = (tag: string, name: string, content: string) => {
@@ -189,17 +236,16 @@ export async function createPrompt(text: string, documents: readonly IDocument[]
 		add('document', document.name, document.text || '[No text in it, only pictures.]');
 	}
 	for (const mention of folder ? findMentions(text) : []) {
-		const file = path.resolve(folder!, mention);
-		const relative = path.relative(await fs.realpath(folder!), await fs.realpath(file).catch(() => file));
-		if (relative.startsWith('..') || path.isAbsolute(relative)) {
-			continue; // Outside of the project: the agent asks first.
+		const found = await resolveMention(folder!, mention);
+		if (!found || found.isFolder || canRead && found.size > Math.min(maxMentionSize, room)) {
+			continue; // The agent looks at it by itself, and asks first when it is outside of the project.
 		}
-		const stat = await fs.stat(file).catch(() => undefined);
-		if (stat?.isFile() && stat.size <= Math.min(maxMentionSize, room)) {
-			const content = await fs.readFile(file);
-			if (!content.includes(0)) {
-				add('file', mention, content.toString('utf8'));
-			}
+		// A character takes four bytes at most; one more tells that the file is cut.
+		const content = await readStart(found.file, Math.min(found.size, Math.max(0, Math.ceil(room)) * 4 + 4));
+		if (!content.includes(0)) {
+			add('file', mention, content.toString('utf8'));
+		} else if (!canRead) {
+			parts.push(wrap('file', mention, '[This is not a text file: it cannot be read here.]'));
 		}
 	}
 	return [...parts, text].filter(part => !!part).join('\n\n');

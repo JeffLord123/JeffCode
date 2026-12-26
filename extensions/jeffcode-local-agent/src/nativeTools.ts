@@ -56,6 +56,8 @@ export interface IPreparedTool {
 	readonly target: string;
 	readonly file?: string;
 	readonly diff?: readonly IDiffLine[];
+	/** Replaces what the mode says about asking the user first. */
+	readonly asks?: boolean;
 	/** Returns what to tell the model. */
 	run(signal: AbortSignal): Promise<string>;
 }

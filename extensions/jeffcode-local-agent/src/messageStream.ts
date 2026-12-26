@@ -6,6 +6,7 @@
 import * as http from 'http';
 import { lmStudioUrl } from './lmStudio';
 import { adaptMessages, IContentBlock, IMessage } from './messages';
+import { Effort, thinkingParameters } from './thinking';
 
 export interface IToolDefinition {
 	readonly name: string;
@@ -19,6 +20,7 @@ export interface IMessageRequest {
 	readonly messages: readonly IMessage[];
 	readonly tools: readonly IToolDefinition[];
 	readonly maxTokens: number;
+	readonly effort?: Effort;
 }
 
 export interface IAnswer {
@@ -134,6 +136,7 @@ export function streamMessage(request: IMessageRequest, listener: IAnswerListene
 			model: request.model, system: request.system, max_tokens: request.maxTokens, stream: true,
 			messages: adaptMessages(request.messages),
 			...(request.tools.length ? { tools: request.tools } : {}),
+			...thinkingParameters(request.effort, request.maxTokens),
 		}));
 		const builder = new AnswerBuilder(listener);
 		// `http` rather than `fetch`, which gives up when a model thinks for minutes before its first word.

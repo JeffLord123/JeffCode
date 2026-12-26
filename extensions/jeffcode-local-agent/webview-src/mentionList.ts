@@ -2,6 +2,8 @@
  *  Copyright (c) JeffCode contributors. All rights reserved.
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
+
+import { isAttached } from '../src/mentions';
 import { h, icon } from './dom';
 
 /** The `@` being written before the caret, if any. */
@@ -30,7 +32,7 @@ export class MentionList {
 	/** Where a list was closed with Escape: it stays closed for this `@`. */
 	private _dismissed = -1;
 
-	constructor(private readonly _input: HTMLTextAreaElement, label: string, private readonly _find: (query: string) => void, private readonly _onDidInsert: () => void) {
+	constructor(private readonly _input: HTMLTextAreaElement, label: string, private readonly _find: (query: string) => void, private readonly _attach: (path: string) => void, private readonly _onDidInsert: () => void) {
 		this.element.setAttribute('role', 'listbox');
 		this.element.setAttribute('aria-label', label);
 		this.element.hidden = true;
@@ -90,7 +92,11 @@ export class MentionList {
 	private _insert(path: string): void {
 		const mention = findMention(this._input);
 		if (mention) {
-			this._input.setRangeText(`${writeMention(path)} `, mention.start, this._input.selectionStart, 'end');
+			const attached = isAttached(path);
+			this._input.setRangeText(attached ? '' : `${writeMention(path)} `, mention.start, this._input.selectionStart, 'end');
+			if (attached) {
+				this._attach(path);
+			}
 		}
 		this._close();
 		this._onDidInsert();
@@ -102,7 +108,7 @@ export class MentionList {
 			const folder = path.endsWith('/');
 			const clean = folder ? path.slice(0, -1) : path;
 			const name = clean.substring(clean.lastIndexOf('/') + 1);
-			const option = h('div', 'mention', icon(folder ? 'folder' : 'file'), h('span', 'mention-name', name), h('span', 'mention-path', clean.substring(0, clean.length - name.length - 1)));
+			const option = h('div', 'mention', icon(folder ? 'folder' : /\.pdf$/i.test(path) ? 'file-pdf' : isAttached(path) ? 'file-media' : 'file'), h('span', 'mention-name', name), h('span', 'mention-path', clean.substring(0, clean.length - name.length - 1)));
 			option.setAttribute('role', 'option');
 			option.setAttribute('aria-selected', String(index === this._selected));
 			option.title = path;

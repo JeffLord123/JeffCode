@@ -7,17 +7,21 @@ import * as assert from 'assert';
 import { promises as fs } from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { fitMessages } from '../contextWindow';
+import { describeSession, fitMessages } from '../contextWindow';
 import { FileHistory } from '../fileHistory';
 import { detectLanguage, parseLocale } from '../language';
 import { diffLines } from '../lineDiff';
-import { findMentions, rankFiles } from '../mentions';
+import { findMentions, rankFiles, splitMentions } from '../mentions';
 import { IMessage } from '../messages';
 import { AnswerBuilder } from '../messageStream';
 import { encodePng, findPreview, readPsd } from '../pictureFormats';
 import { needsApproval } from '../policy';
 import { PermissionMode, ToolAction } from '../protocol';
-import { parseNvidia, parseVmStat } from '../systemStats';
+import { checkFit } from '../memoryFit';
+import { parseEstimate } from '../memoryNeeds';
+import { LoadSplitter, parseNvidia, parseProcesses, parseVmStat } from '../systemStats';
+import { pickEffort, sortEfforts, thinkingParameters } from '../thinking';
+import { htmlToText, isPrivateAddress, parseResults } from '../web';
 import { replaceOnce } from '../textEdit';
 import { cleanTitle } from '../titles';
 
@@ -119,10 +123,11 @@ suite('Local agent', () => {
 
 	test('finds the files that are mentioned, and those that answer a search', () => {
 		assert.deepStrictEqual(findMentions('Look at @src/a.ts, (@"my file.md") and me@home.com or @src/a.ts. @'), ['src/a.ts', 'my file.md']);
+		assert.deepStrictEqual(splitMentions('@a.md, see\n(@"b c.md") @ @...'), [{ text: '@a.md', path: 'a.md' }, { text: ', see\n(' }, { text: '@"b c.md"', path: 'b c.md' }, { text: ') @ @...' }]);
 		const files = ['src/components/PhotoCard.tsx', 'src/pages/photo/index.ts', 'README.md', 'src/photo.css'];
-		assert.deepStrictEqual([rankFiles(files, 'photo', 4), rankFiles(files, 'pcard', 4), rankFiles(files, 'pages\\', 1), rankFiles(files, '', 2).length, rankFiles(files, 'zz', 4)], [
+		assert.deepStrictEqual([rankFiles(files, 'photo', 4, true), rankFiles(files, 'pcard', 4, true), rankFiles(files, 'pages\\', 1, true), rankFiles(files, 'pages\\', 1, false), rankFiles(files, '', 2, true).length, rankFiles(files, 'zz', 4, true)], [
 			['src/photo.css', 'src/pages/photo/', 'src/components/PhotoCard.tsx', 'src/pages/photo/index.ts'],
-			['src/components/PhotoCard.tsx'], ['src/pages/photo/'], 2, [],
+			['src/components/PhotoCard.tsx'], ['src/pages/photo/'], ['src/pages/photo/index.ts'], 2, [],
 		]);
 	});
 
@@ -190,5 +195,67 @@ suite('Local agent', () => {
 			'"Coins droits des cartes."', '**Titre : Fond noir de la page**\n\nVoici pourquoi.', 'Here is the name:\n- Smiley de la page faune', '<think>\nhm\n</think>\nPhoto', '  ',
 			'Un nom beaucoup trop long pour tenir dans la liste des conversations du panneau',
 		].map(cleanTitle), ['Coins droits des cartes', 'Fond noir de la page', 'Smiley de la page faune', 'Photo', undefined, 'Un nom beaucoup trop long pour tenir dans la liste des…']);
+	});
+
+	test('tells the share of the local model in the use of the computer', () => {
+		const splitter = new LoadSplitter();
+		assert.deepStrictEqual([
+			[splitter.split(10, false), splitter.split(90, true), splitter.split(5, true), splitter.split(20, false).agent],
+			parseProcesses('"llama-server.exe","7372","Console","1","4\u00a0381\u00a0604 Ko"\r\n"llama-server.exe","12","Console","1","1,024 K"\r\n'),
+			parseProcesses('  2048 /Users/me/.lmstudio/llama-server\n 900 /bin/zsh\n'), parseProcesses('INFO: No tasks'),
+		], [
+			[{ used: 10, agent: 0, total: 100 }, { used: 90, agent: 80, total: 100 }, { used: 5, agent: 0, total: 100 }, 0],
+			(4381604 + 1024) * 1024, 2048 * 1024, 0,
+		]);
+	});
+
+	test('compares the memory a model needs with what is free', () => {
+		const gibibyte = 1024 ** 3;
+		const need = parseEstimate('Model: x\nContext Length: 65,536\nEstimated GPU Memory:   22.15 GiB\nEstimated Total Memory: 1,024.5 GiB\n');
+		const stats = (used: number, agent: number) => ({ ram: { used: 20, agent: 0, total: 100 }, cpu: { used: 0, agent: 0, total: 100 }, gpu: { vram: { used, agent, total: 32 }, load: undefined, temperature: undefined } });
+		const model = { gpu: 24, total: 40 };
+		assert.deepStrictEqual([
+			need && [need.gpu / gibibyte, need.total / gibibyte], parseEstimate('Error: no model'),
+			[stats(4, 0), stats(20, 0), stats(20, 16)].map(current => checkFit(model, current)), checkFit({ gpu: 24, total: 200 }, stats(4, 0)).fit, checkFit(model, { ...stats(0, 0), gpu: undefined }),
+		], [
+			[22.15, 1024.5], undefined,
+			[{ fit: 'fits', needed: 24, free: 28 }, { fit: 'slow', needed: 24, free: 12 }, { fit: 'fits', needed: 24, free: 28 }], 'impossible', { fit: 'fits', needed: 40, free: 80 },
+		]);
+	});
+
+	test('offers the efforts of a model, and asks for the one that was chosen', () => {
+		const levels = sortEfforts(['xhigh', 'on', 'medium', 'off', 'low']);
+		assert.deepStrictEqual([
+			levels, sortEfforts(['on', 'off']), pickEffort(levels, 'medium'), pickEffort(['off', 'on'], 'medium'), pickEffort([], 'low'),
+			thinkingParameters(undefined, 8000), thinkingParameters('off', 8000), thinkingParameters('on', 8000), thinkingParameters('low', 1000),
+		], [
+			['off', 'low', 'medium', 'xhigh'], ['off', 'on'], 'medium', 'off', undefined,
+			{}, { thinking: { type: 'disabled' } }, { thinking: { type: 'enabled', budget_tokens: 4000 } }, { thinking: { type: 'enabled', budget_tokens: 1024 }, output_config: { effort: 'low' } },
+		]);
+	});
+
+	test('tells what the context is made of', () => {
+		const messages: IMessage[] = [
+			{ role: 'user', content: [{ type: 'text', text: 'x'.repeat(300) }] },
+			{ role: 'user', content: [{ type: 'tool_result', tool_use_id: '1', content: 'y'.repeat(600) }] },
+		];
+		const parts = { system: 's'.repeat(100), tools: '', summary: '', messages };
+		assert.deepStrictEqual([describeSession(parts, 10_000, 500, 2000), describeSession(parts, 1000, 900, 250).slice(-2)], [
+			[{ kind: 'system', tokens: 50 }, { kind: 'messages', tokens: 150 }, { kind: 'files', tokens: 300 }, { kind: 'reserved', tokens: 2000 }, { kind: 'free', tokens: 7500 }],
+			[{ kind: 'reserved', tokens: 100 }, { kind: 'free', tokens: 0 }],
+		]);
+	});
+
+	test('reads the results of a search and the text of a page', () => {
+		const result = (href: string, title: string) => `<div class="links_main result__body"><a rel="nofollow" class="result__a" href="${href}">${title}</a><a class="result__snippet" href="x">Some <b>text</b> &amp; more</a></div>`;
+		assert.deepStrictEqual([
+			parseResults(`<html>${result('//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fa%3Fb%3D1&amp;rut=1', 'One &#x27;1&#39;')}${result('https://duckduckgo.com/y.js?ad=1', 'Ad')}</html>`),
+			htmlToText('<head><title>T</title></head><nav>menu</nav><h1>Hello</h1><script>if (a < b) {}</script><p>One&nbsp;two<br>three</p><ul><li>a</li><li>b</li></ul>'),
+			['127.0.0.1', '10.1.2.3', '172.20.0.1', '192.168.1.1', '169.254.1.1', '::1', 'fe80::1', 'fd00::1', '::ffff:127.0.0.1'].filter(address => !isPrivateAddress(address)),
+			['8.8.8.8', '172.32.0.1', '2606:4700::1111'].filter(isPrivateAddress),
+		], [
+			[{ title: 'One \'1\'', url: 'https://example.com/a?b=1', excerpt: 'Some text & more' }],
+			'## Hello\n\nOne two\nthree\n\n- a\n- b', [], [],
+		]);
 	});
 });

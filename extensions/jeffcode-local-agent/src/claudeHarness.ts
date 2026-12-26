@@ -4,22 +4,27 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { ChildProcess, spawn } from 'child_process';
+import { randomUUID } from 'crypto';
 import * as path from 'path';
 import { createInterface } from 'readline';
 import * as vscode from 'vscode';
-import { IHarness, IReadyModel, ITurn, ITurnSink } from './harness';
+import { IHarness, IReadyModel, ITurn, ITurnSink, IWorkspace } from './harness';
 import { languageName, languageReminder } from './language';
 import { diffLines } from './lineDiff';
 import { IContentBlock } from './messages';
 import { needsApproval } from './policy';
 import { killTree } from './processes';
-import { IToolView, ToolAction } from './protocol';
+import { ContextKind, IContextPart, IToolView, ToolAction } from './protocol';
+import { Effort } from './thinking';
 import { toolLabel } from './toolLabels';
 
 const maxOutputTokens = 8192;
 /** Describing every tool of Claude Code would fill a good part of the context of a local model. */
-const tools = ['Bash', 'Read', 'Edit', 'Write', 'Glob', 'Grep', 'WebFetch'];
-const actions: { readonly [name: string]: ToolAction | undefined } = { Bash: 'command', Read: 'read', Edit: 'edit', Write: 'write', Glob: 'list', Grep: 'search' };
+const tools = ['Bash', 'Read', 'Edit', 'Write', 'Glob', 'Grep'];
+const webTool = 'WebFetch';
+const actions: { readonly [name: string]: ToolAction | undefined } = { Bash: 'command', Read: 'read', Edit: 'edit', Write: 'write', Glob: 'list', Grep: 'search', [webTool]: 'web' };
+const contextKinds: { readonly [id: string]: ContextKind | undefined } = { system_prompt: 'system', system_tools: 'tools', messages: 'messages', autocompact_buffer: 'reserved', free_space: 'free' };
+const describeTimeout = 10_000;
 const maxShownOutput = 20_000;
 const stopTimeout = 3000;
 
@@ -31,6 +36,13 @@ export interface IClaudeCode {
 	readonly token: string;
 	/** Where it runs when no project is open. */
 	readonly emptyFolder: string;
+	/** Sets how hard the model thinks for its next requests. */
+	setEffort(effort: Effort | undefined): void;
+}
+
+/** What Claude Code answers when it is asked how it fills its context. */
+interface IContextUsage {
+	readonly categories?: readonly { readonly id?: string; readonly name: string; readonly tokens: number; readonly kind?: string }[];
 }
 
 /** A line Claude Code writes; only what is used here is described. */
@@ -45,6 +57,9 @@ interface IClaudeMessage {
 	readonly result?: string;
 	readonly errors?: readonly string[];
 	readonly request_id?: string;
+	/** What it says when it starts to summarize the session. */
+	readonly status?: string | null;
+	readonly response?: { readonly request_id?: string; readonly response?: IContextUsage };
 	readonly request?: { readonly subtype: string; readonly tool_name?: string; readonly input?: object; readonly tool_use_id?: string };
 }
 
@@ -89,6 +104,8 @@ export class ClaudeHarness implements IHarness {
 	/** What the process was started with: another model or folder needs another one. */
 	private _startedWith = '';
 	private _listener: ((message: IClaudeMessage) => void) | undefined;
+	/** What waits for an answer about the session. */
+	private readonly _answers = new Map<string, (usage: IContextUsage | undefined) => void>();
 
 	constructor(private readonly _claude: IClaudeCode, saved: unknown) {
 		const id = typeof saved === 'string' ? saved : undefined;
@@ -116,6 +133,35 @@ export class ClaudeHarness implements IHarness {
 		}
 	}
 
+	async compact(workspace: IWorkspace, sink: ITurnSink, signal: AbortSignal): Promise<void> {
+		if (!this._session.id) {
+			throw new Error(vscode.l10n.t("There is nothing to summarize yet."));
+		}
+		const turn: ITurn = { ...workspace, id: '', text: '/compact', images: [], recap: () => '', beforeChange: async () => { }, afterChange: async () => { } };
+		await this._run(turn, sink, signal, true);
+	}
+
+	async describeContext(): Promise<readonly IContextPart[] | undefined> {
+		const child = this._process;
+		if (!child) {
+			return undefined;
+		}
+		const id = `context-${randomUUID()}`;
+		const usage = await new Promise<IContextUsage | undefined>(resolve => {
+			const timer = setTimeout(() => resolve(undefined), describeTimeout);
+			this._answers.set(id, answer => {
+				clearTimeout(timer);
+				resolve(answer);
+			});
+			this._write(child, { type: 'control_request', request_id: id, request: { subtype: 'get_context_usage' } });
+		});
+		this._answers.delete(id);
+		return usage?.categories?.map(({ id: category, name, tokens, kind }): IContextPart => {
+			const known = contextKinds[category ?? ''] ?? (kind === 'free' ? 'free' : kind === 'buffer' ? 'reserved' : 'other');
+			return { kind: known, label: known === 'other' ? name : undefined, tokens };
+		});
+	}
+
 	async run(turn: ITurn, sink: ITurnSink, signal: AbortSignal): Promise<void> {
 		const { resumeAt } = this._session;
 		try {
@@ -131,10 +177,14 @@ export class ClaudeHarness implements IHarness {
 		}
 	}
 
-	private _run(turn: ITurn, sink: ITurnSink, signal: AbortSignal): Promise<void> {
+	/** @param isCommand whether the text is a command of Claude Code, and not a message of the user. */
+	private _run(turn: ITurn, sink: ITurnSink, signal: AbortSignal, isCommand = false): Promise<void> {
 		const folder = turn.folder ?? this._claude.emptyFolder;
 		const child = this._start(turn, folder);
-		this._session = { ...this._session, turns: [...this._session.turns, { id: turn.id, before: this._session.last }] };
+		this._claude.setEffort(turn.effort);
+		if (!isCommand) {
+			this._session = { ...this._session, turns: [...this._session.turns, { id: turn.id, before: this._session.last }] };
+		}
 		const shown = new Map<string, IToolView>();
 		const show = (view: IToolView) => {
 			shown.set(view.id, view);
@@ -142,7 +192,7 @@ export class ClaudeHarness implements IHarness {
 		};
 		let firstWord: number | undefined;
 		let inputTokens = 0;
-		sink.activity('reading');
+		sink.activity(isCommand ? 'compacting' : 'reading');
 
 		return new Promise<void>((resolve, reject) => {
 			let stopTimer: NodeJS.Timeout | undefined;
@@ -182,7 +232,17 @@ export class ClaudeHarness implements IHarness {
 					};
 				}
 				switch (message.type) {
+					case 'system':
+						if (message.subtype === 'status' && message.status === 'compacting') {
+							sink.activity('compacting');
+						} else if (message.subtype === 'compact_boundary' && !isCommand) {
+							sink.notice(vscode.l10n.t("The start of the conversation was summarized, to make room."), false);
+						}
+						break;
 					case 'stream_event': {
+						if (isCommand) {
+							break; // The summary is for the model.
+						}
 						const event = message.event;
 						if (event?.type === 'message_start') {
 							firstWord = undefined;
@@ -236,7 +296,7 @@ export class ClaudeHarness implements IHarness {
 				type: 'user', session_id: '', parent_tool_use_id: null, message: {
 					role: 'user', content: [
 						...turn.images.map(image => ({ type: 'image', source: { type: 'base64', media_type: image.mediaType, data: image.data } })),
-						{ type: 'text', text: `${turn.text || 'Look at this picture.'}${turn.language ? `\n\n[${languageReminder(turn.language)}]` : ''}` },
+						{ type: 'text', text: isCommand ? turn.text : `${turn.text || 'Look at this picture.'}${turn.language ? `\n\n[${languageReminder(turn.language)}]` : ''}` },
 					]
 				}
 			});
@@ -255,6 +315,9 @@ export class ClaudeHarness implements IHarness {
 		const view = shown.get(id) ?? describeTool(id, request.tool_name ?? '', request.input ?? {}, folder);
 		let allowed = false;
 		try {
+			if (view.action === 'web' && !turn.internet()) {
+				throw new Error(); // It was turned off since Claude Code started.
+			}
 			// Whatever Claude Code asks for goes to the user, except the changes they already agreed to.
 			const isChange = view.action === 'edit' || view.action === 'write';
 			if (isChange && !await needsApproval(view.action, view.file, turn.mode(), folder)) {
@@ -287,7 +350,8 @@ export class ClaudeHarness implements IHarness {
 
 	private _start(turn: ITurn, folder: string): ChildProcess {
 		const chat = turn.mode() === 'chat' || !turn.folder;
-		const startedWith = JSON.stringify([turn.model.id, turn.model.contextLength, folder, chat]);
+		const allowedTools = [...(chat ? [] : tools), ...(turn.internet() ? [webTool] : [])].join(',');
+		const startedWith = JSON.stringify([turn.model.id, turn.model.contextLength, folder, allowedTools]);
 		if (this._process && this._process.exitCode === null && this._startedWith === startedWith) {
 			return this._process;
 		}
@@ -296,9 +360,10 @@ export class ClaudeHarness implements IHarness {
 		const child = spawn(this._claude.file, [
 			'--print', '--verbose', '--input-format', 'stream-json', '--output-format', 'stream-json', '--include-partial-messages',
 			'--permission-prompt-tool', 'stdio', '--permission-mode', 'default', '--model', turn.model.id,
-			'--strict-mcp-config', '--setting-sources', 'project,local', '--tools', chat ? '' : tools.join(','),
+			'--strict-mcp-config', '--setting-sources', 'project,local', '--tools', allowedTools,
 			// Whatever the project allows, changes are asked for: it is when they are kept to be undone.
-			'--settings', JSON.stringify({ permissions: { ask: ['Edit', 'Write'] } }),
+			// Pages are read from here: their address is not sent to Anthropic to be checked first.
+			'--settings', JSON.stringify({ permissions: { ask: ['Edit', 'Write', webTool] }, skipWebFetchPreflight: true }),
 			...(turn.language ? ['--append-system-prompt', `Always write to the user in ${languageName(turn.language, 'en')}, even when the files are in another language.`] : []),
 			...(this._session.id ? ['--resume', this._session.id] : []),
 			...(this._session.id && this._session.resumeAt ? ['--resume-session-at', this._session.resumeAt] : []),
@@ -318,6 +383,10 @@ export class ClaudeHarness implements IHarness {
 			try {
 				message = JSON.parse(line) as IClaudeMessage;
 			} catch {
+				return;
+			}
+			if (message.type === 'control_response') {
+				this._answers.get(message.response?.request_id ?? '')?.(message.response?.response);
 				return;
 			}
 			this._listener?.(message);

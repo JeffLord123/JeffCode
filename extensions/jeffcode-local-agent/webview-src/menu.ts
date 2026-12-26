@@ -28,6 +28,8 @@ export interface IMenuOptions {
 
 let current: { readonly anchor: HTMLElement; close(): void } | undefined;
 
+const margin = 8;
+
 export function closeMenu(): void {
 	current?.close();
 }
@@ -45,7 +47,7 @@ function openMenu(anchor: HTMLElement, options: IMenuOptions): void {
 	const list = h('div', 'menu-list');
 	list.setAttribute('role', 'menu');
 	list.setAttribute('aria-label', options.label);
-	const menu = h('div', 'menu');
+	const menu = h('div', 'popover menu');
 	const search = options.search && h('input', 'menu-search');
 	if (search && options.search) {
 		search.placeholder = options.search.placeholder;
@@ -69,19 +71,6 @@ function openMenu(anchor: HTMLElement, options: IMenuOptions): void {
 		menu.append(h('div', 'menu-note', options.note));
 	}
 
-	const close = () => {
-		current = undefined;
-		menu.remove();
-		anchor.setAttribute('aria-expanded', 'false');
-		window.removeEventListener('pointerdown', onPointerDown, true);
-		window.removeEventListener('blur', close);
-		window.removeEventListener('resize', close);
-	};
-	const onPointerDown = (event: PointerEvent) => {
-		if (event.target instanceof Node && !menu.contains(event.target) && !anchor.contains(event.target)) {
-			close();
-		}
-	};
 
 	const render = (filter: string) => {
 		const words = filter.toLowerCase().split(/\s+/);
@@ -104,7 +93,7 @@ function openMenu(anchor: HTMLElement, options: IMenuOptions): void {
 			button.setAttribute('role', 'menuitemradio');
 			button.setAttribute('aria-checked', String(!!item.checked));
 			button.addEventListener('click', () => {
-				close();
+				closeMenu();
 				anchor.focus();
 				item.run();
 			});
@@ -130,10 +119,7 @@ function openMenu(anchor: HTMLElement, options: IMenuOptions): void {
 	menu.addEventListener('keydown', event => {
 		const buttons = [...list.querySelectorAll<HTMLElement>('.menu-item')];
 		const index = buttons.indexOf(document.activeElement as HTMLElement);
-		if (event.key === 'Escape') {
-			close();
-			anchor.focus();
-		} else if (event.key === 'ArrowDown') {
+		if (event.key === 'ArrowDown') {
 			buttons[Math.min(index + 1, buttons.length - 1)]?.focus();
 		} else if (event.key === 'ArrowUp') {
 			(index > 0 ? buttons[index - 1] : search ?? buttons[0])?.focus();
@@ -146,23 +132,47 @@ function openMenu(anchor: HTMLElement, options: IMenuOptions): void {
 		event.stopPropagation();
 	});
 
-	document.body.append(menu);
+	openPopover(anchor, menu);
+	(search ?? list.querySelector<HTMLElement>('[aria-checked="true"]') ?? list.querySelector<HTMLElement>('.menu-item'))?.focus();
+}
+
+/** Shows an element next to a button until the user does something else, or presses Escape. */
+export function openPopover(anchor: HTMLElement, element: HTMLElement, onClose?: () => void): void {
+	closeMenu();
+	const close = () => {
+		current = undefined;
+		element.remove();
+		anchor.setAttribute('aria-expanded', 'false');
+		window.removeEventListener('pointerdown', onPointerDown, true);
+		window.removeEventListener('blur', close);
+		window.removeEventListener('resize', close);
+		onClose?.();
+	};
+	const onPointerDown = (event: PointerEvent) => {
+		if (event.target instanceof Node && !element.contains(event.target) && !anchor.contains(event.target)) {
+			close();
+		}
+	};
+	element.onkeydown = event => {
+		if (event.key === 'Escape') {
+			event.preventDefault();
+			event.stopPropagation();
+			close();
+			anchor.focus();
+		}
+	};
+	document.body.append(element);
 	const box = anchor.getBoundingClientRect();
-	const margin = 8;
-	menu.style.maxWidth = `${window.innerWidth - margin * 2}px`;
+	element.style.maxWidth = `${window.innerWidth - margin * 2}px`;
 	const below = window.innerHeight - box.bottom;
-	if (below >= box.top) {
-		menu.style.top = `${box.bottom + 4}px`;
-		menu.style.maxHeight = `${below - margin - 4}px`;
-	} else {
-		menu.style.bottom = `${window.innerHeight - box.top + 4}px`;
-		menu.style.maxHeight = `${box.top - margin - 4}px`;
-	}
-	menu.style.left = `${Math.max(margin, Math.min(box.left, window.innerWidth - margin - menu.offsetWidth))}px`;
+	const isBelow = below >= box.top;
+	element.style.top = isBelow ? `${box.bottom + 4}px` : '';
+	element.style.bottom = isBelow ? '' : `${window.innerHeight - box.top + 4}px`;
+	element.style.maxHeight = `${(isBelow ? below : box.top) - margin - 4}px`;
+	element.style.left = `${Math.max(margin, Math.min(box.left, window.innerWidth - margin - element.offsetWidth))}px`;
 	anchor.setAttribute('aria-expanded', 'true');
 	current = { anchor, close };
 	window.addEventListener('pointerdown', onPointerDown, true);
 	window.addEventListener('blur', close);
 	window.addEventListener('resize', close);
-	(search ?? list.querySelector<HTMLElement>('[aria-checked="true"]') ?? list.querySelector<HTMLElement>('.menu-item'))?.focus();
 }

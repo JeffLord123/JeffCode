@@ -3,11 +3,39 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-/** Finds the `@file` and `@"file with spaces"` of a message. */
+/** A piece of a message; those with a path mention a file. */
+export interface ITextPart {
+	readonly text: string;
+	readonly path?: string;
+}
+
+/** Cuts a message around its `@file` and `@"file with spaces"`. */
+export function splitMentions(text: string): ITextPart[] {
+	const parts: ITextPart[] = [];
+	let end = 0;
+	for (const match of text.matchAll(/(?<=^|[\s(])@(?:"(?<quoted>[^"\n]+)"|(?<plain>[^\s"]+))/g)) {
+		const quoted = match.groups?.quoted;
+		const path = quoted ?? match.groups?.plain?.replace(/[.,;:!?)]+$/, '');
+		if (path) {
+			if (match.index > end) {
+				parts.push({ text: text.substring(end, match.index) });
+			}
+			const mention = quoted ? match[0] : `@${path}`;
+			parts.push({ text: mention, path });
+			end = match.index + mention.length;
+		}
+	}
+	return end < text.length ? [...parts, { text: text.substring(end) }] : parts;
+}
+
+/** The files a message mentions. */
 export function findMentions(text: string): string[] {
-	const paths = [...text.matchAll(/(?:^|[\s(])@(?:"(?<quoted>[^"\n]+)"|(?<plain>[^\s"]+))/g)]
-		.map(match => match.groups?.quoted ?? match.groups?.plain?.replace(/[.,;:!?)]+$/, '') ?? '');
-	return [...new Set(paths.filter(path => !!path))];
+	return [...new Set(splitMentions(text).flatMap(({ path }) => path ? [path] : []))];
+}
+
+/** Whether a file is given as a picture or as a document, because a model cannot read it as text. */
+export function isAttached(path: string): boolean {
+	return /\.(?:png|jpe?g|jfif|webp|gif|avif|bmp|ico|apng|heic|heif|tiff?|ps[db]|pdf)$/i.test(path);
 }
 
 /** How well a path answers a search, or `undefined` when it does not. */
@@ -35,9 +63,9 @@ function score(path: string, query: string): number | undefined {
 }
 
 /** The files and folders that answer a search best; folders end with a slash. */
-export function rankFiles(files: readonly string[], query: string, count: number): string[] {
+export function rankFiles(files: readonly string[], query: string, count: number, withFolders: boolean): string[] {
 	const folders = new Set<string>();
-	for (const file of files) {
+	for (const file of withFolders ? files : []) {
 		for (let end = file.lastIndexOf('/'); end > 0; end = file.lastIndexOf('/', end - 1)) {
 			const folder = file.substring(0, end + 1);
 			if (folders.has(folder)) {

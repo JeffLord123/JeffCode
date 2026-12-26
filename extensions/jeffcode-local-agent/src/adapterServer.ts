@@ -8,6 +8,7 @@ import * as http from 'http';
 import { AddressInfo } from 'net';
 import { pipeline } from 'stream';
 import { adaptMessages, IMessage } from './messages';
+import { Effort, thinkingParameters } from './thinking';
 
 const host = '127.0.0.1';
 
@@ -20,8 +21,17 @@ export class AdapterServer {
 	/** Only the agents started here know it. */
 	readonly token = randomBytes(24).toString('hex');
 
+	/** How hard the model thinks, whatever its agent asks for: agents do not know what a local model can do. */
+	effort: Effort | undefined;
+
 	private _server: http.Server | undefined;
 	private _url: Promise<string> | undefined;
+	private _running = 0;
+
+	/** Whether the model answers an agent now, also for what the agent does behind the scenes. */
+	get isBusy(): boolean {
+		return this._running > 0;
+	}
 
 	constructor(private readonly _target: string) { }
 
@@ -53,10 +63,12 @@ export class AdapterServer {
 		const chunks: Buffer[] = [];
 		request.on('data', chunk => chunks.push(chunk));
 		request.on('error', () => response.destroy());
-		request.on('end', () => this._forward(request, adaptBody(Buffer.concat(chunks)), response));
+		request.on('end', () => this._forward(request, adaptBody(Buffer.concat(chunks), this.effort), response));
 	}
 
 	private _forward(request: http.IncomingMessage, body: Buffer, response: http.ServerResponse): void {
+		this._running++;
+		response.once('close', () => this._running--);
 		const headers = { ...request.headers, 'content-length': String(body.length) };
 		delete headers.host;
 		delete headers.authorization;
@@ -79,10 +91,16 @@ export class AdapterServer {
 	}
 }
 
-function adaptBody(body: Buffer): Buffer {
+function adaptBody(body: Buffer, effort: Effort | undefined): Buffer {
 	try {
-		const content = JSON.parse(body.toString('utf8')) as { messages?: readonly IMessage[] };
-		return Array.isArray(content.messages) ? Buffer.from(JSON.stringify({ ...content, messages: adaptMessages(content.messages) })) : body;
+		const content = JSON.parse(body.toString('utf8')) as { messages?: readonly IMessage[]; tools?: readonly object[]; thinking?: object; output_config?: object; max_tokens?: number };
+		if (!Array.isArray(content.messages)) {
+			return body;
+		}
+		const { thinking, output_config, ...rest } = content;
+		// Without tools, it is a small job behind the scenes, such as the digest of a page: nobody sees these thoughts, only the wait.
+		const parameters = effort ? thinkingParameters(content.tools?.length ? effort : 'off', content.max_tokens ?? 0) : { thinking, output_config };
+		return Buffer.from(JSON.stringify({ ...rest, ...parameters, messages: adaptMessages(content.messages) }));
 	} catch {
 		return body; // Not a session: LM Studio answers what it wants to it.
 	}

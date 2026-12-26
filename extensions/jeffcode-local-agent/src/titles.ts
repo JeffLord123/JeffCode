@@ -19,9 +19,9 @@ export function cleanTitle(text: string): string | undefined {
 }
 
 /** Asks the model to name a conversation. */
-export async function createTitle(model: string, question: string, answer: string, language: string | undefined, signal: AbortSignal): Promise<string | undefined> {
+export async function createTitle(model: string, question: string, answer: string, language: string | undefined, canThink: boolean, signal: AbortSignal): Promise<string | undefined> {
 	const result = await streamMessage({
-		model, tools: [], maxTokens: 400,
+		model, tools: [], maxTokens: 400, effort: canThink ? 'off' : undefined,
 		system: `You name conversations. Reply with a name of two to six words for the conversation, ${language ? `in ${languageName(language, 'en')}` : 'in the language of the user'}, and nothing else: no quotes, no explanation. The name tells the subject, such as the page or the thing that changes.`,
 		messages: [{ role: 'user', content: `The user asked:\n${question.substring(0, maxExcerpt)}\n\nThe agent answered:\n${answer.substring(0, maxExcerpt)}\n\nThe name of this conversation:` }],
 	}, { text: () => { }, thinking: () => { }, toolStart: () => { } }, signal);

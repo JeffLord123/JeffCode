@@ -47,9 +47,15 @@
         "jeffcode.localAgent.contextLength": {
           "type": "integer",
           "default": 65536,
-          "minimum": 32768,
+          "minimum": 8192,
           "scope": "machine",
           "description": "%config.contextLength%"
+        },
+        "jeffcode.localAgent.internet": {
+          "type": "boolean",
+          "default": false,
+          "scope": "machine",
+          "description": "%config.internet%"
         },
         "jeffcode.localAgent.freeMemoryAfter": {
           "type": "integer",

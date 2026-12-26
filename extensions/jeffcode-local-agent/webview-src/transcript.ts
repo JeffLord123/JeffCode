@@ -4,6 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import MarkdownIt from 'markdown-it';
+import { splitMentions } from '../src/mentions';
 import type { IActivity, IImage, IToolView, IUserItem, MessageFromPanel, TranscriptItem } from '../src/protocol';
 import type { Strings } from '../src/strings';
 import { format, h, icon, iconButton } from './dom';
@@ -11,11 +12,12 @@ import { toUrl } from './images';
 import { toggleMenu } from './menu';
 
 const toolIcons: { readonly [action in IToolView['action']]: string } = {
-	read: 'file', list: 'list-tree', search: 'search', edit: 'edit', write: 'new-file', command: 'terminal', other: 'tools',
+	read: 'file', list: 'list-tree', search: 'search', edit: 'edit', write: 'new-file', command: 'terminal', web: 'globe', other: 'tools',
 };
 
 /** Models write Markdown; the HTML they write is shown as text. */
 const markdown = new MarkdownIt({ html: false, linkify: true, breaks: true });
+markdown.linkify.set({ fuzzyLink: false }); // README.md is a file, not a site of Moldova.
 markdown.disable('image'); // A picture of the web would tell its server about the conversation.
 
 interface IRow {
@@ -176,7 +178,7 @@ export class Transcript {
 			const { kind, since } = this._activity;
 			const activities = {
 				loading: this._strings.activityLoading, reading: this._strings.activityReading, thinking: this._strings.activityThinking,
-				writing: this._strings.activityWriting, running: this._strings.activityRunning, waiting: this._strings.activityWaiting,
+				writing: this._strings.activityWriting, running: this._strings.activityRunning, waiting: this._strings.activityWaiting, compacting: this._strings.activityCompacting,
 			};
 			const tool = kind === 'running' ? tools.findLast(candidate => candidate.status === 'running') : undefined;
 			const seconds = Math.floor((Date.now() - since) / 1000);
@@ -242,7 +244,7 @@ export class Transcript {
 		};
 		const toggle = iconButton('chevron-down', this._strings.showAll, () => open(!element.classList.contains('open')));
 		toggle.classList.add('question-toggle');
-		const text = h('div', 'user-text', item.text);
+		const text = h('div', 'user-text', ...splitMentions(item.text).map(part => part.path && item.mentions?.includes(part.path) ? this._createMention(part.path) : part.text));
 		text.addEventListener('click', () => {
 			if (element.classList.contains('long') && !element.classList.contains('open')) {
 				open(true);
@@ -261,6 +263,19 @@ export class Transcript {
 			h('div', 'bubble-content', pictures.length ? h('div', 'images', ...pictures) : undefined, item.text ? text : undefined),
 			h('div', 'bubble-actions', undo, toggle)));
 		setOpen(element.classList.contains('open'));
+	}
+
+	/** A file of the project, in the text of a message. */
+	private _createMention(path: string): HTMLElement {
+		const name = path.replace(/[\\/]+$/, '').split(/[\\/]/).at(-1) ?? path;
+		const badge = h('button', 'file-badge', icon(/[\\/]$/.test(path) ? 'folder' : 'file'), name);
+		badge.type = 'button';
+		badge.title = path;
+		badge.addEventListener('click', event => {
+			event.stopPropagation(); // Would unfold the message.
+			this._post({ type: 'openMention', path });
+		});
+		return badge;
 	}
 
 	append(id: string, text: string): void {

@@ -4,10 +4,12 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { execFile } from 'child_process';
+import { randomBytes } from 'crypto';
 import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
 import { promisify } from 'util';
+import { Effort, sortEfforts } from './thinking';
 
 const host = '127.0.0.1';
 const port = 1234;
@@ -34,6 +36,8 @@ export interface ILocalModel {
 	/** Whether the model was trained to use tools, without which an agent can only talk. */
 	readonly usesTools: boolean;
 	readonly seesImages: boolean;
+	/** How hard it can be told to think, the lightest first; empty when it cannot. */
+	readonly efforts: readonly Effort[];
 	readonly loaded: readonly ILoadedModel[];
 }
 
@@ -47,7 +51,7 @@ interface IModelsResponse {
 		readonly quantization?: { readonly name?: string | null } | null;
 		readonly size_bytes?: number;
 		readonly max_context_length?: number;
-		readonly capabilities?: { readonly trained_for_tool_use?: boolean; readonly vision?: boolean } | null;
+		readonly capabilities?: { readonly trained_for_tool_use?: boolean; readonly vision?: boolean; readonly reasoning?: { readonly allowed_options?: readonly string[] } | null } | null;
 		readonly loaded_instances?: readonly { readonly id: string; readonly config?: { readonly context_length?: number } }[];
 	}[];
 }
@@ -115,6 +119,7 @@ export async function listModels(): Promise<ILocalModel[] | undefined> {
 		maxContextLength: model.max_context_length ?? 0,
 		usesTools: model.capabilities?.trained_for_tool_use === true,
 		seesImages: model.capabilities?.vision === true,
+		efforts: sortEfforts(model.capabilities?.reasoning?.allowed_options ?? []),
 		loaded: (model.loaded_instances ?? []).map(instance => ({ id: instance.id, contextLength: instance.config?.context_length ?? 0 })),
 	}));
 }
@@ -124,9 +129,8 @@ export async function listModels(): Promise<ILocalModel[] | undefined> {
  * @returns whether LM Studio is installed.
  */
 export async function startServer(): Promise<boolean> {
-	const lms = path.join(os.homedir(), '.lmstudio', 'bin', process.platform === 'win32' ? 'lms.exe' : 'lms');
 	try {
-		await promisify(execFile)(lms, ['server', 'start', '--bind', host, '-p', String(port)], { timeout: 60_000, windowsHide: true });
+		await runLms(['server', 'start', '--bind', host, '-p', String(port)], 60_000);
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
 			return false;
@@ -136,8 +140,29 @@ export async function startServer(): Promise<boolean> {
 	return true;
 }
 
-/** Loads a model in memory, which can take minutes, and returns the name of the loaded copy. */
-export async function loadModel(key: string, contextLength: number): Promise<string> {
+/** Runs the command line of LM Studio, for what its server cannot do. Returns what it writes. */
+export async function runLms(args: readonly string[], timeout?: number): Promise<string> {
+	const lms = path.join(os.homedir(), '.lmstudio', 'bin', process.platform === 'win32' ? 'lms.exe' : 'lms');
+	const { stdout, stderr } = await promisify(execFile)(lms, args, { timeout, windowsHide: true });
+	return `${stdout}\n${stderr}`;
+}
+
+/**
+ * Loads a model in memory, which can take minutes, and returns the name of the loaded copy.
+ * @param gpu share of the model on the graphics card, from 0 to 1; LM Studio chooses when missing.
+ */
+export async function loadModel(key: string, contextLength: number, gpu: number | undefined): Promise<string> {
+	if (gpu !== undefined) {
+		// Only its command line can choose that.
+		const id = `${key}-${randomBytes(3).toString('hex')}`;
+		try {
+			await runLms(['load', key, '-c', String(contextLength), '--gpu', gpu === 0 ? 'off' : gpu === 1 ? 'max' : String(gpu), '--identifier', id, '-y']);
+		} catch (error) {
+			const { stderr, stdout } = error as { readonly stderr?: string; readonly stdout?: string };
+			throw new LmStudioError((stderr || stdout || String(error)).trim().split(/\r?\n/).slice(-3).join(' '));
+		}
+		return id;
+	}
 	const response = await request<{ readonly instance_id: string }>('POST', '/api/v1/models/load', { model: key, context_length: contextLength });
 	return response.instance_id;
 }

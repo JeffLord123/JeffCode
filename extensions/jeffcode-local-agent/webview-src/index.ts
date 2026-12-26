@@ -3,12 +3,18 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import type { DictationState, HarnessId, IDocument, IDroppedFile, IImage, IPanelState, ISystemStats, MessageFromPanel, MessageToPanel, ModelOrder, PermissionMode } from '../src/protocol';
+import { checkFit } from '../src/memoryFit';
+import type { DictationState, HarnessId, IDocument, IDroppedFile, IImage, IModelView, IPanelState, ISystemStats, MessageFromPanel, MessageToPanel, ModelOrder, PermissionMode } from '../src/protocol';
 import type { Strings } from '../src/strings';
-import { format, h, icon, iconButton } from './dom';
+import { ContextMeter } from './contextMeter';
+import { Counters } from './counters';
+import { format, gigabytes, h, icon, iconButton } from './dom';
 import { readFile } from './files';
 import { MentionList, writeMention } from './mentionList';
+import { MentionMarks } from './mentionMarks';
 import { closeMenu, toggleMenu } from './menu';
+import { effortLabel, SettingsPanel } from './settingsPanel';
+import { Speed } from './speed';
 import { pictureButton, Transcript } from './transcript';
 import { openViewer } from './viewer';
 
@@ -58,8 +64,12 @@ function openModels(button: HTMLButtonElement): void {
 		post({ type: 'refreshModels' });
 		return;
 	}
-	const vram = stats?.gpu?.vramTotal;
+	post({ type: 'measureModels' });
 	const { modelOrder } = state;
+	const fit = (item: IModelView) => {
+		const result = stats && !item.loaded ? checkFit(item.need, stats) : undefined;
+		return result && result.fit !== 'fits' ? [{ icon: 'dashboard', title: format(result.fit === 'slow' ? strings.needsMemory : strings.needsTooMuch, gigabytes(result.needed), gigabytes(result.free)), warning: true }] : [];
+	};
 	const order = (id: ModelOrder, label: string) => ({
 		label, checked: id === modelOrder, run: () => {
 			post({ type: 'modelOrder', order: id });
@@ -77,7 +87,7 @@ function openModels(button: HTMLButtonElement): void {
 				...(item.loaded ? [{ icon: 'circle-filled', title: strings.inMemory }] : []),
 				...(item.seesImages ? [{ icon: 'eye', title: strings.seesImages }] : []),
 				...(!item.usesTools ? [{ icon: 'warning', title: strings.noTools, warning: true }] : []),
-				...(vram && item.size > vram ? [{ icon: 'dashboard', title: strings.tooLarge, warning: true }] : []),
+				...fit(item),
 			],
 			run: () => post({ type: 'model', key: item.key }),
 		})),
@@ -96,7 +106,8 @@ const historyButton = iconButton('history', strings.history, () => {
 	historyAnchor = historyButton;
 	post({ type: 'listHistory' });
 });
-const statsRow = h('div', 'stats');
+const settings = new SettingsPanel(strings, change => post({ type: 'configure', change }));
+const counters = new Counters(strings, view => post({ type: 'configure', change: { counters: view } }));
 const transcript = new Transcript(strings, post, view);
 const empty = h('div', 'empty');
 /** Tells what the agent does to screen readers; it is seen in the conversation. */
@@ -111,8 +122,26 @@ const language = dropdown('language', button => {
 		})),
 	});
 });
-language.button.title = strings.language;
-const usage = h('div', 'usage');
+language.button.prepend(icon('comment'));
+const effort = dropdown('effort', button => toggleMenu(button, {
+	label: strings.effort, note: strings.effortNote,
+	items: (state?.settings?.efforts ?? []).map(id => ({ label: effortLabel(id, strings), checked: id === state?.settings?.effort, run: () => post({ type: 'configure', change: { effort: id } }) })),
+}));
+effort.button.title = strings.effort;
+const effortIcon = icon('lightbulb');
+effort.button.prepend(effortIcon);
+const internet = dropdown('internet', button => toggleMenu(button, {
+	label: strings.internet,
+	items: [
+		{ label: strings.internetOff, detail: strings.internetOffDetail, checked: !state?.internet, run: () => post({ type: 'configure', change: { internet: false } }) },
+		{ label: strings.internetOn, detail: state?.harness === 'claude' ? strings.internetOnClaude : strings.internetOnDetail, checked: !!state?.internet, run: () => post({ type: 'configure', change: { internet: true } }) },
+	],
+}));
+internet.button.title = strings.internet;
+const internetIcon = h('span');
+internet.button.prepend(internetIcon);
+const speed = new Speed(strings);
+const contextMeter = new ContextMeter(strings, () => post({ type: 'readContext' }), () => post({ type: 'compact' }));
 
 // The bottom: what to send.
 const attachments = h('div', 'attachments');
@@ -144,38 +173,20 @@ const dictateButton = iconButton('mic', strings.dictate, () => {
 });
 const sendButton = iconButton('arrow-up', strings.send, () => state?.activity ? post({ type: 'stop' }) : send());
 sendButton.classList.add('send');
-const mentions = new MentionList(input, strings.mentions, query => post({ type: 'findFiles', query }), () => renderComposer());
-const composer = h('div', 'composer', mentions.element, attachments, input,
+const mentions = new MentionList(input, strings.mentions, query => post({ type: 'findFiles', query }), path => {
+	reading++; // Until the extension answers.
+	refused = [];
+	post({ type: 'attachFile', path });
+}, () => renderComposer());
+const marks = new MentionMarks(input, paths => post({ type: 'checkMentions', paths }));
+const composer = h('div', 'composer', mentions.element, attachments, marks.element,
 	h('div', 'composer-bar', attachButton, harness.button, mode.button, h('span', 'spacer'), dictateButton, sendButton));
 
 document.getElementById('app')!.append(
-	h('header', '', h('div', 'top', title, newButton, historyButton), h('div', 'top', model.button, freeButton), statsRow),
+	h('header', '', h('div', 'top', title, newButton, historyButton), h('div', 'top', model.button, freeButton, settings.button), counters.element),
 	h('main', '', empty, transcript.element),
-	h('footer', '', h('div', 'status', language.button, usage), activityText, hint, composer, filePicker),
+	h('footer', '', h('div', 'status', h('div', 'chips', language.button, effort.button, internet.button), h('div', 'usage', speed.element, contextMeter.element)), activityText, hint, composer, filePicker),
 	h('div', 'drop', icon('file-media'), strings.dropHere));
-
-function gigabytes(bytes: number): string {
-	return (bytes / 1024 ** 3).toFixed(bytes < 100 * 1024 ** 3 ? 1 : 0);
-}
-
-function renderStats(): void {
-	if (!stats) {
-		return;
-	}
-	const meter = (label: string, value: string, ratio: number | undefined, title = label) => {
-		const fill = h('span', `meter-fill${ratio !== undefined && ratio > 0.9 ? ' high' : ''}`);
-		fill.style.width = `${Math.round((ratio ?? 0) * 100)}%`;
-		const element = h('div', 'stat', h('span', 'stat-label', label), h('span', 'stat-value', value), ratio === undefined ? undefined : h('span', 'meter', fill));
-		element.title = title;
-		return element;
-	};
-	const { gpu } = stats;
-	statsRow.replaceChildren(
-		...(gpu ? [meter(strings.vram, `${gigabytes(gpu.vramUsed)}/${gigabytes(gpu.vramTotal)}`, gpu.vramUsed / gpu.vramTotal)] : []),
-		meter(strings.ram, `${gigabytes(stats.ramUsed)}/${gigabytes(stats.ramTotal)}`, stats.ramUsed / stats.ramTotal),
-		...(gpu?.load !== undefined ? [meter(strings.gpu, `${Math.round(gpu.load)}%`, gpu.load / 100)] : []),
-		...(gpu?.temperature !== undefined ? [meter('', `${Math.round(gpu.temperature)} °C`, Math.min(1, gpu.temperature / 100), strings.temperature)] : []));
-}
 
 function renderState(): void {
 	if (!state) {
@@ -184,7 +195,8 @@ function renderState(): void {
 	const busy = !!state.activity;
 	document.body.classList.toggle('claude', state.harness === 'claude');
 	title.textContent = title.title = state.title ?? strings.newConversation;
-	language.label.textContent = state.language.name ? format(strings.answersIn, state.language.name) : strings.answersAuto;
+	language.label.textContent = state.language.name || strings.languageAuto;
+	language.button.title = state.language.name ? format(strings.answersIn, state.language.name) : strings.answersAuto;
 	const selected = state.models?.find(item => item.key === state?.model);
 	model.label.textContent = selected?.name ?? (state.modelsError ? strings.connect : state.models ? strings.chooseModel : strings.loadingModels);
 	model.button.title = selected ? `${selected.name} · ${selected.description}` : state.modelsError ?? strings.chooseModel;
@@ -202,13 +214,20 @@ function renderState(): void {
 	transcript.setActivity(state.activity);
 	const activities = {
 		loading: strings.activityLoading, reading: strings.activityReading, thinking: strings.activityThinking,
-		writing: strings.activityWriting, running: strings.activityRunning, waiting: strings.activityWaiting,
+		writing: strings.activityWriting, running: strings.activityRunning, waiting: strings.activityWaiting, compacting: strings.activityCompacting,
 	};
 	activityText.textContent = state.activity ? activities[state.activity.kind] : '';
-	usage.textContent = state.usage ? [
-		format(strings.context, Math.min(100, Math.round(state.usage.contextTokens / state.usage.contextLength * 100))),
-		...(state.usage.tokensPerSecond ? [format(strings.speed, Math.round(state.usage.tokensPerSecond))] : []),
-	].join(' · ') : '';
+	effort.button.hidden = !state.settings?.efforts.length;
+	effort.label.textContent = state.settings?.effort ? format(strings.effortChip, effortLabel(state.settings.effort, strings)) : '';
+	effort.button.classList.toggle('on', state.settings?.effort !== 'off');
+	internet.label.textContent = state.internet ? strings.internetOn : strings.internetOff;
+	internetIcon.className = `codicon codicon-${state.internet ? 'globe' : 'lock'}`;
+	internet.button.classList.toggle('on', state.internet);
+	speed.set(state.usage?.tokensPerSecond);
+	speed.setRunning(state.activity?.kind === 'writing' || state.activity?.kind === 'thinking');
+	contextMeter.update(state);
+	settings.update(state);
+	counters.setView(state.counters);
 
 	const label = busy ? strings.stop : strings.send;
 	sendButton.title = label;
@@ -227,14 +246,8 @@ function renderComposer(): void {
 	attachments.replaceChildren(
 		...images.map((image, index) => removable(pictureButton(image, strings.viewPicture, () => view(images, index)), () => images = images.filter(other => other !== image))),
 		...documents.map(document => removable(h('span', 'chip', icon(document.pages.length ? 'file-pdf' : 'file'), h('span', '', document.name)), () => documents = documents.filter(other => other !== document))));
-	const selected = state?.models?.find(item => item.key === state?.model);
-	const blind = images.length > 0 && !!selected && !selected.seesImages;
-	const scan = selected && !selected.seesImages ? documents.find(document => !document.text && document.pages.length) : undefined;
-	const warning = refused.length ? format(strings.refused, refused.join(', ')) : blind ? strings.cannotSee : scan ? format(strings.pictureOnly, scan.name)
-		: state?.otherLanguage ? format(strings.otherLanguage, state.otherLanguage) : '';
-	const progress = dictation === 'recording' ? strings.listening : dictation === 'transcribing' ? strings.transcribing : reading ? strings.readingFiles : '';
-	hint.classList.toggle('warning', !progress && !!warning);
-	hint.textContent = progress || warning;
+	const blind = renderHint();
+
 	sendButton.disabled = !state?.activity && (blind || reading > 0 || !input.value.trim() && !images.length && !documents.length);
 
 	const label = dictation === 'recording' ? strings.stopDictation : strings.dictate;
@@ -246,7 +259,27 @@ function renderComposer(): void {
 	dictateButton.firstElementChild?.classList.toggle('codicon-modifier-spin', dictateButton.disabled);
 
 	input.style.height = 'auto';
-	input.style.height = `${input.scrollHeight}px`;
+	input.style.height = `${input.scrollHeight + 1}px`; // It is rounded: a zoomed window would scroll by less than a pixel.
+	marks.update();
+}
+
+/** Tells what is going on, or what may go wrong. Returns whether pictures would be sent to a model that does not see them. */
+function renderHint(): boolean {
+	const selected = state?.models?.find(item => item.key === state?.model);
+	const blind = images.length > 0 && !!selected && !selected.seesImages;
+	const scan = selected && !selected.seesImages ? documents.find(document => !document.text && document.pages.length) : undefined;
+	const memory = stats && selected && !selected.loaded && !state?.activity ? checkFit(selected.need, stats) : undefined;
+	const warning = refused.length ? format(strings.refused, refused.join(', ')) : blind ? strings.cannotSee : scan ? format(strings.pictureOnly, scan.name)
+		: state?.settings?.tooSmall ? strings.contextTooSmall
+		: memory && memory.fit !== 'fits' ? format(memory.fit === 'slow' ? strings.needsMemory : strings.needsTooMuch, Math.round(memory.needed / 1024 ** 3), Math.round(memory.free / 1024 ** 3))
+		: state?.otherLanguage ? format(strings.otherLanguage, state.otherLanguage) : '';
+	const progress = dictation === 'recording' ? strings.listening : dictation === 'transcribing' ? strings.transcribing : reading ? strings.readingFiles : '';
+	hint.classList.toggle('warning', !progress && !!warning);
+	const text = progress || warning;
+	if (hint.textContent !== text) {
+		hint.textContent = text; // It is read aloud each time it is written.
+	}
+	return blind;
 }
 
 function send(): void {
@@ -366,10 +399,15 @@ function readDrop(event: DragEvent): void {
 window.addEventListener('message', (event: MessageEvent<MessageToPanel>) => {
 	const message = event.data;
 	switch (message.type) {
-		case 'state':
+		case 'state': {
+			const sameFiles = state?.mode === message.state.mode && state.project === message.state.project;
 			state = message.state;
 			renderState();
+			if (!sameFiles) {
+				marks.reset();
+			}
 			break;
+		}
 		case 'transcript':
 			transcript.reset(message.items);
 			renderState();
@@ -383,7 +421,15 @@ window.addEventListener('message', (event: MessageEvent<MessageToPanel>) => {
 			break;
 		case 'stats':
 			stats = message.stats;
-			renderStats();
+			counters.update(stats);
+			settings.updateStats(stats);
+			renderHint();
+			break;
+		case 'speed':
+			speed.set(message.tokensPerSecond);
+			break;
+		case 'context':
+			contextMeter.show(message.context);
 			break;
 		case 'history':
 			if (historyAnchor) {
@@ -415,6 +461,9 @@ window.addEventListener('message', (event: MessageEvent<MessageToPanel>) => {
 			break;
 		case 'files':
 			mentions.show(message.query, message.paths);
+			break;
+		case 'mentions':
+			marks.setFound(message.asked, message.found);
 			break;
 		case 'dropped':
 			if (message.paths.length) {

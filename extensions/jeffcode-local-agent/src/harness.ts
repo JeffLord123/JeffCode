@@ -3,7 +3,8 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { ActivityKind, IImage, IToolView, PermissionMode } from './protocol';
+import { ActivityKind, IContextPart, IImage, IToolView, PermissionMode } from './protocol';
+import { Effort } from './thinking';
 
 /** A model in memory, ready for an agent. */
 export interface IReadyModel {
@@ -13,22 +14,30 @@ export interface IReadyModel {
 	readonly lease: string | undefined;
 }
 
+/** What a harness works with. */
+export interface IWorkspace {
+	readonly model: IReadyModel;
+	/** Read again before each tool: the user can change it during the turn. */
+	readonly mode: () => PermissionMode;
+	/** The project; without one, the agent cannot use files. */
+	readonly folder: string | undefined;
+	/** The language to answer in, when it is known. */
+	readonly language: string | undefined;
+	/** How hard the model thinks, when it can be told. */
+	readonly effort: Effort | undefined;
+	/** Whether it may look on the web; it can be turned off during the turn. */
+	readonly internet: () => boolean;
+}
+
 /** A message of the user, and what the agent may use to answer it. */
-export interface ITurn {
+export interface ITurn extends IWorkspace {
 	/** The message of the user it answers. */
 	readonly id: string;
 	/** With what is attached to it. */
 	readonly text: string;
 	readonly images: readonly IImage[];
-	readonly model: IReadyModel;
-	/** Read again before each tool: the user can change it during the turn. */
-	readonly mode: () => PermissionMode;
-	/** The project; without one, the agent has no tools. */
-	readonly folder: string | undefined;
 	/** What was said before this message, for a harness that lost it. */
 	readonly recap: () => string;
-	/** The language to answer in, when it is known. */
-	readonly language: string | undefined;
 	/** To be called around each change of a file, so that it can be undone. */
 	beforeChange(file: string): Promise<void>;
 	afterChange(file: string): Promise<void>;
@@ -51,6 +60,10 @@ export interface ITurnSink {
 export interface IHarness {
 	/** Resolves when the agent is done, or once `signal` stopped it. */
 	run(turn: ITurn, sink: ITurnSink, signal: AbortSignal): Promise<void>;
+	/** Replaces what the model has in mind by a summary of it. The user still sees the whole conversation. */
+	compact(workspace: IWorkspace, sink: ITurnSink, signal: AbortSignal): Promise<void>;
+	/** What the memory of the model is made of, with what is left; `undefined` when it is not known. */
+	describeContext(contextLength: number): Promise<readonly IContextPart[] | undefined>;
 	/** Forgets the last messages of the user, and the answers to them. */
 	undo(ids: ReadonlySet<string>): void;
 	/** What to give back to the harness to go on with the conversation later. */
