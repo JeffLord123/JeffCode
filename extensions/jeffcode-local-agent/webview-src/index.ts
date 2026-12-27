@@ -4,6 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { checkFit } from '../src/memoryFit';
+import { MessageRecall } from '../src/messageRecall';
 import type { DictationState, HarnessId, IDocument, IDraft, IDroppedFile, IImage, IModelView, IPanelState, ISystemStats, MessageFromPanel, MessageToPanel, ModelOrder, PermissionMode } from '../src/protocol';
 import type { Strings } from '../src/strings';
 import { ContextMeter } from './contextMeter';
@@ -22,6 +23,7 @@ import { openViewer } from './viewer';
 const vscode = acquireVsCodeApi();
 const strings = JSON.parse(document.getElementById('strings')!.textContent!) as Strings;
 const post = (message: MessageFromPanel) => vscode.postMessage(message);
+const recall = new MessageRecall();
 
 const harnesses: readonly { readonly id: HarnessId; readonly label: string; readonly detail: string }[] = [
 	{ id: 'jeffcode', label: strings.harnessJeffcode, detail: strings.harnessJeffcodeDetail },
@@ -297,6 +299,7 @@ function send(): void {
 		return;
 	}
 	post({ type: 'send', draft: { text: input.value.trim(), images, documents } });
+	recall.stop();
 	input.value = '';
 	images = [];
 	documents = [];
@@ -319,6 +322,7 @@ function change(id: string): number | undefined {
 	conversation = id;
 	const { draft, position } = others.get(id) ?? {};
 	others.delete(id);
+	recall.stop();
 	input.value = draft?.text ?? '';
 	images = [...draft?.images ?? []];
 	documents = [...draft?.documents ?? []];
@@ -331,8 +335,42 @@ function insert(text: string): void {
 	const before = input.value.substring(0, input.selectionStart);
 	const after = input.value.substring(input.selectionEnd);
 	input.focus();
+	recall.stop();
 	input.setRangeText(`${before && !/\s$/.test(before) ? ' ' : ''}${text}${after && !/^\s/.test(after) ? ' ' : ''}`, input.selectionStart, input.selectionEnd, 'end');
 	renderComposer();
+}
+
+/** Writes a message found with the arrow keys. */
+function showRecalled(text: string | undefined): void {
+	if (text !== undefined) {
+		input.value = text;
+		input.setSelectionRange(text.length, text.length);
+		renderComposer();
+		input.scrollTop = input.scrollHeight;
+	}
+}
+
+/** The arrow keys go through the previous messages, once the caret has no line left to go to. */
+function recallWithKey(event: KeyboardEvent): void {
+	const step = event.key === 'ArrowUp' ? 1 : event.key === 'ArrowDown' ? -1 : undefined;
+	if (!step || event.defaultPrevented || event.isComposing || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) {
+		return;
+	}
+	if (recall.isActive) {
+		event.preventDefault();
+		showRecalled(recall.move(step));
+		return;
+	}
+	const { selectionStart, selectionEnd, value } = input;
+	if (step !== 1 || selectionStart !== selectionEnd) {
+		return;
+	}
+	// Only the page knows how the text is wrapped: on the first line, the key does not move the caret.
+	requestAnimationFrame(() => {
+		if (input.selectionStart === selectionStart && input.value === value) {
+			post({ type: 'readPrevious' });
+		}
+	});
 }
 
 async function addFiles(files: readonly File[]): Promise<void> {
@@ -363,12 +401,16 @@ function toFile({ name, data }: IDroppedFile, type?: string): File {
 	return new File([new Uint8Array(data)], name, { type });
 }
 
-input.addEventListener('input', renderComposer);
+input.addEventListener('input', () => {
+	recall.stop();
+	renderComposer();
+});
 input.addEventListener('keydown', event => {
 	if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
 		event.preventDefault();
 		send();
 	}
+	recallWithKey(event);
 });
 input.addEventListener('paste', event => {
 	const files = [...event.clipboardData?.files ?? []];
@@ -495,7 +537,13 @@ window.addEventListener('message', (event: MessageEvent<MessageToPanel>) => {
 				insert(message.text);
 			}
 			break;
+		case 'previous':
+			if (message.conversation === conversation && !recall.isActive) {
+				showRecalled(recall.start(message.texts, input.value));
+			}
+			break;
 		case 'draft':
+			recall.stop();
 			// What was being written stays, after what comes back.
 			input.value = [message.draft.text, input.value].filter(text => !!text).join('\n\n');
 			images = [...message.draft.images, ...images];

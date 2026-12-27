@@ -18,6 +18,8 @@ export const releaseNotes: readonly IReleaseNotes[] = [
 		release: '0.7.5',
 		changes: [
 			localize('jeffcode.notes.075.tabs', "**Tabs in the Local Agent.** Open several conversations at the top of the panel. Each one keeps its model and works on its own, and its tab tells when the agent works, waits for you, or has finished. They open again with your project."),
+			localize('jeffcode.notes.075.recall', "**Up arrow** in the text field: brings back your previous messages, to send or change them."),
+			localize('jeffcode.notes.075.undo', "**Going back** also finds the files made by the commands of the agent. It asks first, and moves them to the trash."),
 			localize('jeffcode.notes.075.storage', "**Conversations under control.** The settings of the panel show how much room they take on your computer and where they are. Choose how long to keep them: always by default."),
 			localize('jeffcode.notes.075.news', "**This window.** It appears once after each update. The \"What's New\" button at the bottom right opens it again."),
 		],

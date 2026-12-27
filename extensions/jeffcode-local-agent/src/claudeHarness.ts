@@ -137,7 +137,7 @@ export class ClaudeHarness implements IHarness {
 		if (!this._session.id) {
 			throw new Error(vscode.l10n.t("There is nothing to summarize yet."));
 		}
-		const turn: ITurn = { ...workspace, id: '', text: '/compact', images: [], recap: () => '', beforeChange: async () => { }, afterChange: async () => { } };
+		const turn: ITurn = { ...workspace, id: '', text: '/compact', images: [], recap: () => '', beforeChange: async () => { }, afterChange: async () => { }, beforeCommand: async () => async () => { } };
 		await this._run(turn, sink, signal, true);
 	}
 
@@ -190,6 +190,16 @@ export class ClaudeHarness implements IHarness {
 			shown.set(view.id, view);
 			sink.tool(view);
 		};
+		// What to call once each tool that may change files stopped, by id.
+		const changing = new Map<string, () => Promise<void>>();
+		const changed: Promise<void>[] = [];
+		const didChange = (id: string) => {
+			const finishTool = changing.get(id);
+			if (finishTool) {
+				changing.delete(id);
+				changed.push(finishTool().catch(() => { /* Undoing asks before it replaces this file. */ }));
+			}
+		};
 		let firstWord: number | undefined;
 		let inputTokens = 0;
 		sink.activity(isCommand ? 'compacting' : 'reading');
@@ -206,11 +216,17 @@ export class ClaudeHarness implements IHarness {
 						sink.tool({ ...view, status: 'failed' });
 					}
 				}
-				if (error && !signal.aborted) {
-					reject(error);
-				} else {
-					resolve();
+				// Those that were stopped may have changed files too, and the user can undo right after.
+				for (const id of [...changing.keys()]) {
+					didChange(id);
 				}
+				void Promise.all(changed).then(() => {
+					if (error && !signal.aborted) {
+						reject(error);
+					} else {
+						resolve();
+					}
+				});
 			};
 			const onExit = () => finish(new Error(vscode.l10n.t("Claude Code stopped unexpectedly.")));
 			const stop = () => {
@@ -277,14 +293,12 @@ export class ClaudeHarness implements IHarness {
 							const view = block.type === 'tool_result' && block.tool_use_id ? shown.get(block.tool_use_id) : undefined;
 							if (view && view.status !== 'denied') {
 								show({ ...view, status: block.is_error ? 'failed' : 'done', output: view.diff && !block.is_error ? undefined : readResult(block.content) });
-								if (view.diff && view.file && !block.is_error) {
-									turn.afterChange(view.file).catch(() => { /* Undoing asks before it replaces this file. */ });
-								}
+								didChange(view.id);
 							}
 						}
 						break;
 					case 'control_request':
-						void this._answer(child, message, turn, folder, sink, shown, show, signal);
+						void this._answer(child, message, turn, folder, sink, shown, show, changing, signal);
 						break;
 					case 'result':
 						finish(message.is_error ? new Error(message.result || message.errors?.join('\n') || vscode.l10n.t("Claude Code could not answer.")) : undefined);
@@ -304,7 +318,7 @@ export class ClaudeHarness implements IHarness {
 	}
 
 	/** Claude Code asks whether it can use a tool. */
-	private async _answer(child: ChildProcess, message: IClaudeMessage, turn: ITurn, folder: string, sink: ITurnSink, shown: ReadonlyMap<string, IToolView>, show: (view: IToolView) => void, signal: AbortSignal): Promise<void> {
+	private async _answer(child: ChildProcess, message: IClaudeMessage, turn: ITurn, folder: string, sink: ITurnSink, shown: ReadonlyMap<string, IToolView>, show: (view: IToolView) => void, changing: Map<string, () => Promise<void>>, signal: AbortSignal): Promise<void> {
 		const { request, request_id } = message;
 		const reply = (response: object) => this._write(child, { type: 'control_response', response: { subtype: 'success', request_id, response } });
 		if (request?.subtype !== 'can_use_tool') {
@@ -327,8 +341,12 @@ export class ClaudeHarness implements IHarness {
 				show({ ...view, status: 'asking' });
 				allowed = await sink.ask(view);
 			}
-			if (allowed && isChange && view.file && !signal.aborted) {
-				await turn.beforeChange(view.file);
+			const { file } = view;
+			if (allowed && isChange && file && !signal.aborted) {
+				await turn.beforeChange(file);
+				changing.set(view.id, () => turn.afterChange(file));
+			} else if (allowed && view.action === 'command' && !signal.aborted) {
+				changing.set(view.id, await turn.beforeCommand());
 			}
 		} catch {
 			allowed = false; // Without an answer, or a way back, the tool is not used.

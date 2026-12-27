@@ -18,6 +18,7 @@ import { diffLines } from '../lineDiff';
 import { askPatiently, isLoadingRefusal, LoadingRefusal } from '../loadingRefusal';
 import { findMentions, rankFiles, splitMentions } from '../mentions';
 import { IMessage } from '../messages';
+import { MessageRecall } from '../messageRecall';
 import { AnswerBuilder } from '../messageStream';
 import { encodePng, findPreview, readPsd } from '../pictureFormats';
 import { needsApproval } from '../policy';
@@ -173,6 +174,89 @@ suite('Local agent', () => {
 		} finally {
 			await fs.rm(root, { recursive: true, force: true });
 		}
+	});
+
+	test('finds what a command made, and never removes what it did not make', async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), 'jeffcode-agent-'));
+		try {
+			const project = path.join(root, 'project');
+			const write = async (name: string, content: string) => {
+				await fs.mkdir(path.dirname(path.join(project, name)), { recursive: true });
+				await fs.writeFile(path.join(project, name), content);
+			};
+			const left = async () => (await fs.readdir(project, { recursive: true })).map(name => name.split(path.sep).join('/')).sort();
+			const names = (files: readonly string[]) => files.map(file => path.relative(project, file).split(path.sep).join('/')).sort();
+			await write('mine.txt', 'mine');
+			const history = new FileHistory(path.join(root, 'history'));
+			const finish = await history.beforeCommand('1', project);
+			await write('made/deep/a.txt', 'a');
+			await write('made/b.txt', 'b');
+			await write('mine.txt', 'changed by the command');
+			await write('node_modules/x/index.js', 'x');
+			await fs.mkdir(path.join(project, 'empty'));
+			await finish();
+			await history.before('1', path.join(project, 'agent', 'c.txt'));
+			await write('agent/c.txt', 'c');
+			await history.after(path.join(project, 'agent', 'c.txt'));
+			await write('made/later.txt', 'by the user, after the command');
+			await write('made/b.txt', 'changed by the user');
+			const turns = new Set(['1']);
+			const again = new FileHistory(path.join(root, 'history')); // As after a restart.
+			const plan = await again.plan(turns);
+			const removed: string[] = [];
+			await again.restore(plan, turns, async file => {
+				removed.push(file);
+				await fs.rm(file);
+			});
+			assert.deepStrictEqual({ byCommand: names(plan.files.filter(file => file.byCommand).map(({ file }) => file)), changedSince: names(plan.changedSince), removed: names(removed), left: await left() }, {
+				byCommand: ['made/b.txt', 'made/deep/a.txt'], changedSince: ['made/b.txt'], removed: ['agent/c.txt', 'made/b.txt', 'made/deep/a.txt'],
+				left: ['made', 'made/later.txt', 'mine.txt', 'node_modules', 'node_modules/x', 'node_modules/x/index.js'],
+			});
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
+	test('leaves alone what a command moved, and what was there before', async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), 'jeffcode-agent-'));
+		try {
+			const project = path.join(root, 'project');
+			await fs.mkdir(project);
+			await fs.writeFile(path.join(project, 'mine.txt'), 'mine');
+			const history = new FileHistory(path.join(root, 'history'));
+			const finish = await history.beforeCommand('1', project);
+			await fs.rename(path.join(project, 'mine.txt'), path.join(project, 'moved.txt'));
+			await finish();
+			await (await history.beforeCommand('2', project))();
+			const missing = await history.beforeCommand('3', path.join(root, 'nowhere'));
+			await missing();
+			assert.deepStrictEqual((await history.plan(new Set(['1', '2', '3']))).files, []);
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
+	test('keeps every change when the agent uses several tools at once', async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), 'jeffcode-agent-'));
+		try {
+			const history = new FileHistory(path.join(root, 'history'));
+			const files = Array.from({ length: 12 }, (_, index) => path.join(root, `${index}.txt`));
+			await Promise.all(files.map(async file => {
+				await history.before('1', file);
+				await fs.writeFile(file, 'x');
+				await history.after(file);
+			}));
+			const plan = await new FileHistory(path.join(root, 'history')).plan(new Set(['1']));
+			assert.deepStrictEqual([plan.files.length, plan.changedSince], [files.length, []]);
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
+	test('brings back the previous messages, then what was being written', () => {
+		const recall = new MessageRecall();
+		const seen = [recall.isActive, recall.move(1), recall.start(['last', 'first'], 'draft'), recall.move(1), recall.move(1), recall.move(-1), recall.move(-1), recall.isActive, recall.move(-1), recall.start([], 'draft'), recall.isActive];
+		assert.deepStrictEqual(seen, [false, undefined, 'last', 'first', undefined, 'last', 'draft', false, undefined, undefined, false]);
 	});
 
 	test('keeps the conversations of every project, and finds the old ones', async () => {

@@ -144,7 +144,7 @@ export function getStrings() {
 		undoAllDetail: vscode.l10n.t("Puts the files back and gives you this message to edit"),
 		undoTalk: vscode.l10n.t("Only the Conversation"),
 		undoTalkDetail: vscode.l10n.t("Keeps the files as they are now"),
-		undoNote: vscode.l10n.t("What commands did is not undone."),
+		undoNote: vscode.l10n.t("Asks before it removes the files that commands made. What commands changed or deleted is not put back."),
 		showAll: vscode.l10n.t("Show the Whole Message"),
 		showLess: vscode.l10n.t("Show Less"),
 		viewPicture: vscode.l10n.t("View the Picture"),

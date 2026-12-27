@@ -17,6 +17,8 @@ import { ActivityKind, ApprovalAnswer, HarnessId, IActivity, IDraft, IModelSetti
 import { createTitle } from './titles';
 
 const maxRecap = 20_000;
+/** Of the files shown in a question. */
+const maxNames = 15;
 /** The speed is shown again after this many ms while the model writes. */
 const speedInterval = 500;
 
@@ -258,6 +260,11 @@ export class Conversation {
 				text: await createPrompt(text, documents, folder, ready.contextLength, this.canRead),
 				images: model.seesImages ? [...images, ...documents.flatMap(document => document.pages)] : images,
 				beforeChange: file => history.before(id, file), afterChange: file => history.after(file),
+				beforeCommand: async () => {
+					// A command is worth more than the way back: what cannot be followed is not undone.
+					const finishCommand = folder ? await history.beforeCommand(id, folder).catch(() => undefined) : undefined;
+					return async () => finishCommand?.().catch(() => { /* The same. */ });
+				},
 			}, this._createSink(ready.contextLength), abort.signal);
 			await this._host.didAnswer(model.key, detectLanguage(this._readAnswer(id)), language);
 			if (!abort.signal.aborted) {
@@ -348,22 +355,51 @@ export class Conversation {
 
 	/** Returns whether the files are as they were before these messages. */
 	private async _restoreFiles(turns: ReadonlySet<string>): Promise<boolean> {
-		const plan = await this._fileHistory.plan(turns);
-		const names = (list: readonly string[]) => list.map(file => vscode.workspace.asRelativePath(file, false)).join('\n');
+		let plan = await this._fileHistory.plan(turns);
+		const nameOf = (file: string) => vscode.workspace.asRelativePath(file, false);
+		const names = (list: readonly string[]) => list.map(nameOf).join('\n');
 		const touched = new Set(plan.files.map(({ file }) => vscode.Uri.file(file).toString()));
 		const unsaved = vscode.workspace.textDocuments.filter(document => document.isDirty && touched.has(document.uri.toString()));
 		if (unsaved.length) {
 			void vscode.window.showWarningMessage(vscode.l10n.t("Save or close these files first, they have changes that are not saved:"), { modal: true, detail: names(unsaved.map(document => document.uri.fsPath)) });
 			return false;
 		}
-		if (plan.changedSince.length) {
+		const made = plan.files.filter(({ byCommand }) => byCommand).map(({ file }) => file);
+		const changedSince = plan.changedSince.filter(file => !made.includes(file));
+		if (changedSince.length) {
 			const confirm = vscode.l10n.t("Undo Anyway");
-			const choice = await vscode.window.showWarningMessage(vscode.l10n.t("These files also changed after the agent. Those changes will be lost:"), { modal: true, detail: names(plan.changedSince) }, confirm);
+			const choice = await vscode.window.showWarningMessage(vscode.l10n.t("These files also changed after the agent. Those changes will be lost:"), { modal: true, detail: names(changedSince) }, confirm);
 			if (choice !== confirm) {
 				return false;
 			}
 		}
-		await this._fileHistory.restore(plan, turns);
+		if (made.length) {
+			// The user, or another program, may have made them at the same time.
+			const trash = vscode.l10n.t("Move to Trash");
+			const keep = vscode.l10n.t("Keep Them");
+			const detail = made.slice(0, maxNames).map(file => plan.changedSince.includes(file) ? vscode.l10n.t("{0} (changed since)", nameOf(file)) : nameOf(file));
+			if (made.length > maxNames) {
+				detail.push(vscode.l10n.t("and {0} more", made.length - maxNames));
+			}
+			const choice = await vscode.window.showWarningMessage(vscode.l10n.t("These files appeared while the agent was running commands. Move them to the trash too?"), { modal: true, detail: detail.join('\n') }, trash, keep);
+			if (!choice) {
+				return false;
+			}
+			if (choice === keep) {
+				plan = { ...plan, files: plan.files.filter(({ byCommand }) => !byCommand) };
+			}
+		}
+		const left: string[] = [];
+		await this._fileHistory.restore(plan, turns, async file => {
+			try {
+				await vscode.workspace.fs.delete(vscode.Uri.file(file), { useTrash: true });
+			} catch {
+				left.push(file); // Some drives have no trash: nothing is removed for good.
+			}
+		});
+		if (left.length) {
+			void vscode.window.showWarningMessage(vscode.l10n.t("These files could not be moved to the trash. Remove them yourself if you do not need them:"), { modal: true, detail: names(left) });
+		}
 		return true;
 	}
 

@@ -387,6 +387,12 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 			case 'undo':
 				await shown.undo(message.id, message.files);
 				break;
+			case 'readPrevious': {
+				// Those of this conversation first, then those of the other tabs.
+				const written = [shown, ...this._conversations.filter(other => other !== shown)].flatMap(({ items }) => items.flatMap(item => item.kind === 'user' && item.text ? [item.text] : []).reverse());
+				this._post({ type: 'previous', conversation: shown.id, texts: [...new Set(written)] });
+				break;
+			}
 			case 'configure':
 				await this._configure(message.change);
 				break;

@@ -261,7 +261,13 @@ export class NativeHarness implements IHarness {
 			if (changes) {
 				await turn.beforeChange(changes);
 			}
-			const output = await prepared.run(signal);
+			const finishCommand = prepared.action === 'command' ? await turn.beforeCommand() : undefined;
+			let output: string;
+			try {
+				output = await prepared.run(signal);
+			} finally {
+				await finishCommand?.();
+			}
 			if (changes) {
 				await turn.afterChange(changes);
 			}

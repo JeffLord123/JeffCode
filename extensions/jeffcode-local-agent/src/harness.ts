@@ -41,6 +41,8 @@ export interface ITurn extends IWorkspace {
 	/** To be called around each change of a file, so that it can be undone. */
 	beforeChange(file: string): Promise<void>;
 	afterChange(file: string): Promise<void>;
+	/** To be called before each command; returns what to call once it stopped. Neither one fails. */
+	beforeCommand(): Promise<() => Promise<void>>;
 }
 
 /** Where a harness tells what the agent does. */

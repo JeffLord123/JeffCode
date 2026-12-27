@@ -263,6 +263,8 @@ export type MessageToPanel =
 	| { readonly type: 'stats'; readonly stats: ISystemStats }
 	| { readonly type: 'history'; readonly conversations: readonly IConversationSummary[] }
 	| { readonly type: 'dictation'; readonly state: DictationState; readonly text?: string }
+	/** What the user wrote before, the latest first. */
+	| { readonly type: 'previous'; readonly conversation: string; readonly texts: readonly string[] }
 	/** Gives back a message that could not be sent, or that was undone. */
 	| { readonly type: 'draft'; readonly draft: IDraft }
 	/** What was dropped from the explorer, or converted. */
@@ -283,6 +285,7 @@ export type MessageFromPanel =
 	| { readonly type: 'ready' }
 	| { readonly type: 'send'; readonly draft: IDraft }
 	| { readonly type: 'stop' }
+	| { readonly type: 'readPrevious' }
 	| { readonly type: 'answer'; readonly id: string; readonly answer: ApprovalAnswer }
 	| { readonly type: 'new' }
 	| { readonly type: 'showTab'; readonly id: string }
