@@ -5,6 +5,7 @@
 
 import * as http from 'http';
 import { lmStudioUrl } from './lmStudio';
+import { askPatiently, isLoadingRefusal, LoadingRefusal } from './loadingRefusal';
 import { adaptMessages, IContentBlock, IMessage } from './messages';
 import { Effort, thinkingParameters } from './thinking';
 
@@ -131,6 +132,10 @@ export class AnswerBuilder {
 
 /** Asks a model of LM Studio for the next message of a session. */
 export function streamMessage(request: IMessageRequest, listener: IAnswerListener, signal: AbortSignal): Promise<IAnswer> {
+	return askPatiently(() => streamMessageOnce(request, listener, signal), signal);
+}
+
+function streamMessageOnce(request: IMessageRequest, listener: IAnswerListener, signal: AbortSignal): Promise<IAnswer> {
 	return new Promise<IAnswer>((resolve, reject) => {
 		const body = Buffer.from(JSON.stringify({
 			model: request.model, system: request.system, max_tokens: request.maxTokens, stream: true,
@@ -173,7 +178,7 @@ export function streamMessage(request: IMessageRequest, listener: IAnswerListene
 				try {
 					message = errorMessage((JSON.parse(rest) as IStreamEvent).error);
 				} catch { /* Not an answer of LM Studio. */ }
-				reject(new Error(message));
+				reject(isLoadingRefusal(response.statusCode, rest) ? new LoadingRefusal(message) : new Error(message));
 			});
 		});
 		sent.on('error', reject);

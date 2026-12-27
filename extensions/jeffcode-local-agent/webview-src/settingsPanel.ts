@@ -4,17 +4,25 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { checkFit } from '../src/memoryFit';
-import type { IPanelState, ISettingsChange, ISystemStats } from '../src/protocol';
+import type { IPanelState, ISettingsChange, IStorageUse, ISystemStats, MessageFromPanel } from '../src/protocol';
 import type { Strings } from '../src/strings';
 import { format, gigabytes, h, icon, iconButton, segments } from './dom';
 import { closeMenu, openPopover } from './menu';
 
 const freeAfterChoices = [5, 15, 30, 60, 0];
+/** In days. */
+const keepChoices = [30, 90, 365, 0];
 const defaultShare = 0.5;
 
 /** `65536` as `64k`. */
 export function formatContext(tokens: number): string {
 	return `${Math.round(tokens / 1024)}k`;
+}
+
+/** Bytes as a file manager would tell them. */
+function formatSize(bytes: number): string {
+	const megabytes = bytes / 1024 ** 2;
+	return megabytes < 0.1 ? `${Math.ceil(bytes / 1024)} KB` : megabytes >= 1024 ? `${(megabytes / 1024).toFixed(1)} GB` : `${megabytes.toFixed(megabytes < 10 ? 1 : 0)} MB`;
 }
 
 export function effortLabel(effort: string, strings: Strings): string {
@@ -33,8 +41,9 @@ export class SettingsPanel {
 	private _isSliding = false;
 	private _state: IPanelState | undefined;
 	private _stats: ISystemStats | undefined;
+	private _storage: IStorageUse | undefined;
 
-	constructor(private readonly _strings: Strings, private readonly _change: (change: ISettingsChange) => void) {
+	constructor(private readonly _strings: Strings, private readonly _post: (message: MessageFromPanel) => void) {
 		this.button = iconButton('settings-gear', _strings.settings, () => this._toggle());
 		this.button.setAttribute('aria-haspopup', 'dialog');
 		this._element.setAttribute('role', 'dialog');
@@ -54,6 +63,15 @@ export class SettingsPanel {
 		}
 	}
 
+	showStorage(use: IStorageUse): void {
+		this._storage = use;
+		this._refresh();
+	}
+
+	private _change(change: ISettingsChange): void {
+		this._post({ type: 'configure', change });
+	}
+
 	private _toggle(): void {
 		if (this._isOpen) {
 			closeMenu();
@@ -65,6 +83,7 @@ export class SettingsPanel {
 			this._isSliding = false;
 		});
 		this._isOpen = true;
+		this._post({ type: 'measureStorage' });
 		this._element.querySelector<HTMLElement>('input, button, select')?.focus();
 	}
 
@@ -95,7 +114,26 @@ export class SettingsPanel {
 			this._createField(strings.freeAfter, this._createSelect(strings.freeAfter, freeAfterChoices.includes(state.freeAfter) ? freeAfterChoices : [state.freeAfter, ...freeAfterChoices],
 				state.freeAfter, minutes => minutes ? format(strings.minutes, minutes) : strings.never, freeAfter => this._change({ freeAfter }))),
 			this._createField(strings.dictationLanguage, this._createSelect(strings.dictationLanguage, ['', ...state.languages.map(({ code }) => code), 'auto'], state.dictationLanguage,
-				code => code === '' ? strings.sameLanguage : code === 'auto' ? strings.anyLanguage : state.languages.find(language => language.code === code)?.name ?? code, dictationLanguage => this._change({ dictationLanguage }))));
+				code => code === '' ? strings.sameLanguage : code === 'auto' ? strings.anyLanguage : state.languages.find(language => language.code === code)?.name ?? code, dictationLanguage => this._change({ dictationLanguage }))),
+			h('h3', '', strings.conversations),
+			this._createField(strings.keepFor, this._createSelect(strings.keepFor, keepChoices.includes(state.keepConversations) ? keepChoices : [state.keepConversations, ...keepChoices],
+				state.keepConversations, days => this._formatDays(days), keepConversations => this._change({ keepConversations })), strings.keepNote),
+			this._createStorage());
+	}
+
+	private _formatDays(days: number): string {
+		const { _strings: strings } = this;
+		return !days ? strings.always : days === 365 ? strings.year : days % 30 ? format(strings.days, days) : days === 30 ? strings.month : format(strings.months, days / 30);
+	}
+
+	/** What the conversations take on the disk, and where they are. */
+	private _createStorage(): HTMLElement {
+		const { _strings: strings, _storage: storage } = this;
+		const show = h('button', 'link-button', strings.showFolder);
+		show.type = 'button';
+		show.addEventListener('click', () => this._post({ type: 'showStorage' }));
+		const text = !storage ? strings.measuring : format(storage.count === 1 ? strings.conversationUse : strings.conversationsUse, storage.count.toLocaleString(), formatSize(storage.bytes));
+		return h('div', 'field', h('div', 'field-row storage', h('span', '', text), show));
 	}
 
 	private _createModel({ contextLength, contextSteps, gpu, effort, efforts, tooSmall }: NonNullable<IPanelState['settings']>): HTMLElement[] {

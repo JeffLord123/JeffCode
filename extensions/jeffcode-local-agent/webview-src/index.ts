@@ -4,7 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { checkFit } from '../src/memoryFit';
-import type { DictationState, HarnessId, IDocument, IDroppedFile, IImage, IModelView, IPanelState, ISystemStats, MessageFromPanel, MessageToPanel, ModelOrder, PermissionMode } from '../src/protocol';
+import type { DictationState, HarnessId, IDocument, IDraft, IDroppedFile, IImage, IModelView, IPanelState, ISystemStats, MessageFromPanel, MessageToPanel, ModelOrder, PermissionMode } from '../src/protocol';
 import type { Strings } from '../src/strings';
 import { ContextMeter } from './contextMeter';
 import { Counters } from './counters';
@@ -15,6 +15,7 @@ import { MentionMarks } from './mentionMarks';
 import { closeMenu, toggleMenu } from './menu';
 import { effortLabel, SettingsPanel } from './settingsPanel';
 import { Speed } from './speed';
+import { Tabs } from './tabs';
 import { pictureButton, Transcript } from './transcript';
 import { openViewer } from './viewer';
 
@@ -38,6 +39,10 @@ const uriTypes = ['application/vnd.code.uri-list', 'text/uri-list'];
 let state: IPanelState | undefined;
 let stats: ISystemStats | undefined;
 let dictation: DictationState = 'idle';
+/** The one on the screen. */
+let conversation = '';
+/** What is being written in the other conversations, and where they are scrolled to. */
+const others = new Map<string, { readonly draft: IDraft; readonly position: number | undefined }>();
 let images: IImage[] = [];
 let documents: IDocument[] = [];
 /** How many files are being read or converted. */
@@ -57,7 +62,12 @@ function dropdown(className: string, onClick: (button: HTMLButtonElement) => voi
 
 // The top: the model, the conversation and the counters.
 const view = (pictures: readonly IImage[], index: number) => openViewer(pictures, index, strings, image => post({ type: 'openImage', image }));
-const title = h('h1', 'title');
+const tabs = new Tabs(strings, (id, byMouse) => {
+	post({ type: 'showTab', id });
+	if (byMouse) {
+		input.focus();
+	}
+}, id => post({ type: 'closeTab', id }));
 const model = dropdown('model', button => openModels(button));
 function openModels(button: HTMLButtonElement): void {
 	if (!state?.models?.length) {
@@ -106,7 +116,7 @@ const historyButton = iconButton('history', strings.history, () => {
 	historyAnchor = historyButton;
 	post({ type: 'listHistory' });
 });
-const settings = new SettingsPanel(strings, change => post({ type: 'configure', change }));
+const settings = new SettingsPanel(strings, post);
 const counters = new Counters(strings, view => post({ type: 'configure', change: { counters: view } }));
 const transcript = new Transcript(strings, post, view);
 const empty = h('div', 'empty');
@@ -183,7 +193,7 @@ const composer = h('div', 'composer', mentions.element, attachments, marks.eleme
 	h('div', 'composer-bar', attachButton, harness.button, mode.button, h('span', 'spacer'), dictateButton, sendButton));
 
 document.getElementById('app')!.append(
-	h('header', '', h('div', 'top', title, newButton, historyButton), h('div', 'top', model.button, freeButton, settings.button), counters.element),
+	h('header', '', h('div', 'top', tabs.element, newButton), h('div', 'top', model.button, freeButton, historyButton, settings.button), counters.element),
 	h('main', '', empty, transcript.element),
 	h('footer', '', h('div', 'status', h('div', 'chips', language.button, effort.button, internet.button), h('div', 'usage', speed.element, contextMeter.element)), activityText, hint, composer, filePicker),
 	h('div', 'drop', icon('file-media'), strings.dropHere));
@@ -194,15 +204,15 @@ function renderState(): void {
 	}
 	const busy = !!state.activity;
 	document.body.classList.toggle('claude', state.harness === 'claude');
-	title.textContent = title.title = state.title ?? strings.newConversation;
+	tabs.update(state.tabs, state.conversation);
 	language.label.textContent = state.language.name || strings.languageAuto;
 	language.button.title = state.language.name ? format(strings.answersIn, state.language.name) : strings.answersAuto;
 	const selected = state.models?.find(item => item.key === state?.model);
 	model.label.textContent = selected?.name ?? (state.modelsError ? strings.connect : state.models ? strings.chooseModel : strings.loadingModels);
 	model.button.title = selected ? `${selected.name} · ${selected.description}` : state.modelsError ?? strings.chooseModel;
 	model.button.disabled = busy;
-	freeButton.hidden = !state.holdsModel;
-	freeButton.disabled = busy;
+	freeButton.hidden = state.holdsModel === 'no';
+	freeButton.disabled = state.holdsModel === 'busy';
 	harness.label.textContent = harnesses.find(item => item.id === state?.harness)?.label ?? '';
 	harness.button.disabled = busy;
 	mode.label.textContent = modes.find(item => item.id === state?.mode)?.label ?? '';
@@ -213,7 +223,7 @@ function renderState(): void {
 
 	transcript.setActivity(state.activity);
 	const activities = {
-		loading: strings.activityLoading, reading: strings.activityReading, thinking: strings.activityThinking,
+		loading: strings.activityLoading, queued: strings.activityQueued, reading: strings.activityReading, thinking: strings.activityThinking,
 		writing: strings.activityWriting, running: strings.activityRunning, waiting: strings.activityWaiting, compacting: strings.activityCompacting,
 	};
 	activityText.textContent = state.activity ? activities[state.activity.kind] : '';
@@ -292,6 +302,28 @@ function send(): void {
 	documents = [];
 	refused = [];
 	renderComposer();
+}
+
+function hasDraft(): boolean {
+	return !!input.value.trim() || images.length > 0 || documents.length > 0;
+}
+
+/** Puts away what is being written in a conversation, and brings back what was in another one. Returns where to scroll it to. */
+function change(id: string): number | undefined {
+	if (!conversation) {
+		conversation = id; // The panel just opened: what was typed meanwhile stays.
+		return undefined;
+	}
+	closeMenu();
+	others.set(conversation, { draft: { text: input.value, images, documents }, position: transcript.position });
+	conversation = id;
+	const { draft, position } = others.get(id) ?? {};
+	others.delete(id);
+	input.value = draft?.text ?? '';
+	images = [...draft?.images ?? []];
+	documents = [...draft?.documents ?? []];
+	refused = [];
+	return position;
 }
 
 /** Puts a text where the caret is, with the spaces it needs around it. */
@@ -403,15 +435,24 @@ window.addEventListener('message', (event: MessageEvent<MessageToPanel>) => {
 			const sameFiles = state?.mode === message.state.mode && state.project === message.state.project;
 			state = message.state;
 			renderState();
+			for (const id of others.keys()) {
+				if (!state.tabs.some(tab => tab.id === id)) {
+					others.delete(id);
+				}
+			}
 			if (!sameFiles) {
 				marks.reset();
 			}
 			break;
 		}
-		case 'transcript':
-			transcript.reset(message.items);
-			renderState();
+		case 'transcript': {
+			// The state comes right after it.
+			const position = message.conversation === conversation ? undefined : change(message.conversation);
+			transcript.reset(message.items, position);
+			empty.hidden = !transcript.isEmpty;
+			renderComposer();
 			break;
+		}
 		case 'item':
 			transcript.set(message.item);
 			empty.hidden = true;
@@ -431,15 +472,18 @@ window.addEventListener('message', (event: MessageEvent<MessageToPanel>) => {
 		case 'context':
 			contextMeter.show(message.context);
 			break;
+		case 'storage':
+			settings.showStorage(message.use);
+			break;
 		case 'history':
 			if (historyAnchor) {
 				closeMenu();
 				toggleMenu(historyAnchor, {
 					label: strings.history, empty: strings.noHistory,
 					items: message.conversations.map(conversation => ({
-						label: conversation.title, detail: new Date(conversation.date).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }),
+						label: conversation.title, checked: state?.tabs.some(({ id }) => id === conversation.id), detail: new Date(conversation.date).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }),
 						action: { icon: 'trash', title: strings.deleteConversation, run: () => post({ type: 'deleteConversation', id: conversation.id }) },
-						run: () => post({ type: 'openConversation', id: conversation.id }),
+						run: () => post({ type: 'openConversation', id: conversation.id, keepTab: hasDraft() }),
 					})),
 				});
 			}

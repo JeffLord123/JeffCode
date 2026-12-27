@@ -8,5 +8,6 @@
 	"config.freeMemoryAfter": "After how many minutes without a message the memory of the model is freed. 0 keeps it until the window is closed.",
 	"config.language": "The language the agent answers in, such as fr or en, or auto to follow your messages. Empty uses the language of your system.",
 	"config.dictationLanguage": "The language you dictate in, such as fr or en, or auto to recognize it. Empty uses the language of the answers.",
+	"config.keepConversations": "After how many days without a message the conversations of every project are deleted. 0 keeps them for good.",
 	"config.contextLength": "How much a local agent can keep in mind, in tokens. A larger value lets it work longer on bigger projects, but takes more graphics memory and makes it slower. Models that support less use their own maximum, and the size chosen for a model in the settings of the panel comes first."
 }

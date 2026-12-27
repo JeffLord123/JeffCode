@@ -9,6 +9,7 @@ import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
 import { promisify } from 'util';
+import { askPatiently, isLoadingRefusal, LoadingRefusal } from './loadingRefusal';
 import { Effort, sortEfforts } from './thinking';
 
 const host = '127.0.0.1';
@@ -59,8 +60,12 @@ interface IModelsResponse {
 /** LM Studio answered with an error; the message is its own. */
 export class LmStudioError extends Error { }
 
+function request<T>(method: 'GET' | 'POST', route: string, body?: object, timeout?: number, signal?: AbortSignal): Promise<T> {
+	return askPatiently(() => requestOnce<T>(method, route, body, timeout), signal);
+}
+
 /** Uses `http` rather than `fetch`, which gives up after five minutes: loading a large model can take longer. */
-function request<T>(method: 'GET' | 'POST', route: string, body?: object, timeout?: number): Promise<T> {
+function requestOnce<T>(method: 'GET' | 'POST', route: string, body: object | undefined, timeout: number | undefined): Promise<T> {
 	return new Promise<T>((resolve, reject) => {
 		const payload = body && JSON.stringify(body);
 		const req = http.request({
@@ -74,7 +79,8 @@ function request<T>(method: 'GET' | 'POST', route: string, body?: object, timeou
 			res.on('end', () => {
 				const text = Buffer.concat(chunks).toString('utf8');
 				if (res.statusCode !== 200) {
-					reject(new LmStudioError(readError(text) ?? `HTTP ${res.statusCode}`));
+					const message = readError(text) ?? `HTTP ${res.statusCode}`;
+					reject(isLoadingRefusal(res.statusCode, text) ? new LoadingRefusal(message) : new LmStudioError(message));
 					return;
 				}
 				try {
@@ -100,10 +106,10 @@ function readError(text: string): string | undefined {
 }
 
 /** The language models installed in LM Studio, or `undefined` when its server is not running. */
-export async function listModels(): Promise<ILocalModel[] | undefined> {
+export async function listModels(signal?: AbortSignal): Promise<ILocalModel[] | undefined> {
 	let response: IModelsResponse;
 	try {
-		response = await request<IModelsResponse>('GET', '/api/v1/models', undefined, 10_000);
+		response = await request<IModelsResponse>('GET', '/api/v1/models', undefined, 10_000, signal);
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === 'ECONNREFUSED') {
 			return undefined;

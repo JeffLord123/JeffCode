@@ -36,8 +36,8 @@ export interface IClaudeCode {
 	readonly token: string;
 	/** Where it runs when no project is open. */
 	readonly emptyFolder: string;
-	/** Sets how hard the model thinks for its next requests. */
-	setEffort(effort: Effort | undefined): void;
+	/** Sets how hard a model thinks for its next requests. */
+	setEffort(model: string, effort: Effort | undefined): void;
 }
 
 /** What Claude Code answers when it is asked how it fills its context. */
@@ -181,7 +181,7 @@ export class ClaudeHarness implements IHarness {
 	private _run(turn: ITurn, sink: ITurnSink, signal: AbortSignal, isCommand = false): Promise<void> {
 		const folder = turn.folder ?? this._claude.emptyFolder;
 		const child = this._start(turn, folder);
-		this._claude.setEffort(turn.effort);
+		this._claude.setEffort(turn.model.id, turn.effort);
 		if (!isCommand) {
 			this._session = { ...this._session, turns: [...this._session.turns, { id: turn.id, before: this._session.last }] };
 		}

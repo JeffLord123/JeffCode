@@ -1,0 +1,45 @@
+/*---------------------------------------------------------------------------------------------
+ *  Copyright (c) JeffCode contributors. All rights reserved.
+ *  Licensed under the MIT License. See License.txt in the project root for license information.
+ *--------------------------------------------------------------------------------------------*/
+
+/* Read at leisure: wider than a question. The title and the button stay in place while the changes scroll. */
+.monaco-dialog-box:has(.jeffcode-whats-new) {
+	width: 560px;
+}
+
+.monaco-dialog-box .dialog-message-row .dialog-message-container:has(.jeffcode-whats-new) {
+	overflow: hidden;
+}
+
+.monaco-dialog-box .dialog-message-row .dialog-message-container:has(.jeffcode-whats-new) .dialog-message {
+	flex: none;
+	margin-bottom: 12px;
+	font-size: 16px;
+}
+
+.monaco-dialog-box .jeffcode-whats-new {
+	flex: 0 1 auto;
+	min-height: 0;
+	max-height: 52vh;
+	overflow-y: auto;
+	padding-right: 12px;
+	line-height: 1.5;
+	scrollbar-width: thin;
+	scrollbar-color: var(--vscode-scrollbarSlider-background) transparent;
+}
+
+.monaco-dialog-box .jeffcode-whats-new h3 {
+	margin: 24px 0 8px;
+	font-size: var(--vscode-bodyFontSize);
+	font-weight: 600;
+	color: var(--vscode-descriptionForeground);
+}
+
+.monaco-dialog-box .jeffcode-whats-new ul {
+	margin: 0;
+}
+
+.monaco-dialog-box .jeffcode-whats-new li + li {
+	margin-top: 8px;
+}

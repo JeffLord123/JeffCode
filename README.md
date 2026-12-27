@@ -52,6 +52,7 @@ On first launch JeffCode offers to install the Claude Code extension. You can al
 
 The robot button at the top right, next to the browser, opens the **Local Agent** panel: a conversation with a model installed in [LM Studio](https://lmstudio.ai), which works in the project you have open. JeffCode starts the server of LM Studio and loads the model when needed. The model stays on your computer, and costs nothing. The agent is offline unless you turn the Internet on.
 
+- **Tabs:** the + at the top opens another conversation, next to the first one. Each tab keeps its model, its agent and its permissions, and works on its own. A turning circle means that the agent works, a question mark that it waits for you, a dot that it finished while you were elsewhere. The tabs open again with the project. Two tabs on the same model share it; two different models work at the same time when the memory has room for both. Otherwise the second one waits until the first one is done.
 - **Model:** the list at the top shows the size of each model, the largest first, whether it sees pictures (eye) and whether it needs more graphics memory than what is free now, its context included.
 - **Counters:** the load and temperature of the graphics card, its memory, the processor and the memory, as graphs of the last minute or as gauges: click them to change. The share of the agent has its own color; for the loads, it is an estimate. The graphics card is shown for NVIDIA cards only.
 - **Settings:** the gear holds the settings of the model (size of the context, share on the graphics card, thinking) and of the agent (Internet, counters, when the memory is freed, language of the dictation). The number of processor threads can only be changed in LM Studio.
@@ -63,9 +64,10 @@ The robot button at the top right, next to the browser, opens the **Local Agent*
 - **Files:** drop them anywhere on the panel, paste them, or use the + button: pictures of any usual format (photos of phones, raw photos, TIFF and Photoshop included), PDF and text files. Type `@` to give a file of the project, whatever the permissions: it turns into a badge once it is recognized. A click on a picture shows it larger.
 - **Going back:** the arrow of a message undoes everything the agent did since then, files included, or only the conversation. What commands did is not undone.
 - **Language:** above the text field, the language the agent is told to answer in, which is also the one of the dictation. The panel tells when a model does not follow it.
+- **Conversations:** they stay on your computer, one file each. The settings tell how many there are and what room they take in all your projects, open their folder, and choose how long to keep them after their last message: always by default.
 - **Dictation:** the microphone button writes what you say, with [Whisper](https://github.com/ggml-org/whisper.cpp) on this computer. The speech model is downloaded the first time (about 580 MB). On macOS, install the program first with `brew install whisper-cpp`.
 
-The memory of a model that JeffCode loaded is freed after 15 minutes without a message (`jeffcode.localAgent.freeMemoryAfter`), when you choose another model, or when the window closes. `jeffcode.localAgent.contextLength` sets the context of the models you did not change in the panel (65,536 tokens by default). Agents work on folders of your computer, not in WSL or SSH windows.
+The memory of a model that JeffCode loaded is freed after 15 minutes without a message (`jeffcode.localAgent.freeMemoryAfter`), when another model needs the room, or when the window closes. `jeffcode.localAgent.contextLength` sets the context of the models you did not change in the panel (65,536 tokens by default). Agents work on folders of your computer, not in WSL or SSH windows.
 
 ## WSL and SSH
 
@@ -94,6 +96,8 @@ pnpm install --frozen-lockfile
 pnpm run compile
 ./scripts/code.sh
 ```
+
+Before a release, describe it in [releaseNotes.ts](src/vs/workbench/contrib/jeffcode/common/releaseNotes.ts): JeffCode shows it once after the update, and again from the "What's New" button at the bottom right. Without an entry for the release, nothing is shown.
 
 Packaged builds for Windows and macOS are produced by [.github/workflows/jeffcode-release.yml](.github/workflows/jeffcode-release.yml) when a `jeffcode-*` tag is pushed.
 

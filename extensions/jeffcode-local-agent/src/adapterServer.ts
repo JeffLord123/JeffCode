@@ -7,6 +7,7 @@ import { randomBytes } from 'crypto';
 import * as http from 'http';
 import { AddressInfo } from 'net';
 import { pipeline } from 'stream';
+import { isLoadingRefusal, refusalDelay, refusalLimit } from './loadingRefusal';
 import { adaptMessages, IMessage } from './messages';
 import { Effort, thinkingParameters } from './thinking';
 
@@ -14,15 +15,16 @@ const host = '127.0.0.1';
 
 /**
  * Stands between the agents of this window and LM Studio, for this computer only, to send it
- * sessions that every model accepts; see {@link adaptMessages}. Answers go through untouched.
+ * sessions that every model accepts; see {@link adaptMessages}. Answers go through untouched,
+ * except when LM Studio refuses because it starts to load a model: it is asked again.
  */
 export class AdapterServer {
 
 	/** Only the agents started here know it. */
 	readonly token = randomBytes(24).toString('hex');
 
-	/** How hard the model thinks, whatever its agent asks for: agents do not know what a local model can do. */
-	effort: Effort | undefined;
+	/** How hard each model thinks, whatever its agent asks for: agents do not know what a local model can do. */
+	readonly efforts = new Map<string, Effort | undefined>();
 
 	private _server: http.Server | undefined;
 	private _url: Promise<string> | undefined;
@@ -63,7 +65,7 @@ export class AdapterServer {
 		const chunks: Buffer[] = [];
 		request.on('data', chunk => chunks.push(chunk));
 		request.on('error', () => response.destroy());
-		request.on('end', () => this._forward(request, adaptBody(Buffer.concat(chunks), this.effort), response));
+		request.on('end', () => this._forward(request, adaptBody(Buffer.concat(chunks), this.efforts), response));
 	}
 
 	private _forward(request: http.IncomingMessage, body: Buffer, response: http.ServerResponse): void {
@@ -73,31 +75,60 @@ export class AdapterServer {
 		delete headers.host;
 		delete headers.authorization;
 		delete headers['transfer-encoding'];
-		const forwarded = http.request(new URL(request.url ?? '/', this._target), { method: request.method, headers }, answer => {
-			response.writeHead(answer.statusCode ?? 502, answer.headers);
-			pipeline(answer, response, () => { /* Either side stopped: the other one is closed too. */ });
-		});
-		forwarded.on('error', error => {
+		const since = Date.now();
+		let forwarded: http.ClientRequest;
+		let retry: NodeJS.Timeout | undefined;
+		const fail = (error: Error) => {
 			if (response.headersSent) {
 				response.destroy();
 				return;
 			}
 			response.writeHead(502, { 'content-type': 'application/json' });
 			response.end(JSON.stringify({ type: 'error', error: { type: 'api_error', message: `LM Studio does not answer: ${error.message}` } }));
-		});
+		};
+		const forward = () => {
+			forwarded = http.request(new URL(request.url ?? '/', this._target), { method: request.method, headers }, answer => {
+				if (answer.statusCode !== 500) {
+					response.writeHead(answer.statusCode ?? 502, answer.headers);
+					pipeline(answer, response, () => { /* Either side stopped: the other one is closed too. */ });
+					return;
+				}
+				const chunks: Buffer[] = [];
+				answer.on('data', chunk => chunks.push(chunk));
+				answer.on('error', fail);
+				answer.on('end', () => {
+					const content = Buffer.concat(chunks);
+					if (response.destroyed) {
+						return;
+					}
+					if (isLoadingRefusal(answer.statusCode, content.toString('utf8')) && Date.now() - since < refusalLimit) {
+						retry = setTimeout(forward, refusalDelay);
+						return;
+					}
+					response.writeHead(500, answer.headers);
+					response.end(content);
+				});
+			});
+			forwarded.on('error', fail);
+			forwarded.end(body);
+		};
 		// Interrupting the agent must also stop the model.
-		response.on('close', () => forwarded.destroy());
-		forwarded.end(body);
+		response.on('close', () => {
+			clearTimeout(retry);
+			forwarded.destroy();
+		});
+		forward();
 	}
 }
 
-function adaptBody(body: Buffer, effort: Effort | undefined): Buffer {
+function adaptBody(body: Buffer, efforts: ReadonlyMap<string, Effort | undefined>): Buffer {
 	try {
-		const content = JSON.parse(body.toString('utf8')) as { messages?: readonly IMessage[]; tools?: readonly object[]; thinking?: object; output_config?: object; max_tokens?: number };
+		const content = JSON.parse(body.toString('utf8')) as { model?: string; messages?: readonly IMessage[]; tools?: readonly object[]; thinking?: object; output_config?: object; max_tokens?: number };
 		if (!Array.isArray(content.messages)) {
 			return body;
 		}
 		const { thinking, output_config, ...rest } = content;
+		const effort = efforts.get(content.model ?? '');
 		// Without tools, it is a small job behind the scenes, such as the digest of a page: nobody sees these thoughts, only the wait.
 		const parameters = effort ? thinkingParameters(content.tools?.length ? effort : 'off', content.max_tokens ?? 0) : { thinking, output_config };
 		return Buffer.from(JSON.stringify({ ...rest, ...parameters, messages: adaptMessages(content.messages) }));

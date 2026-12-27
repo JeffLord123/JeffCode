@@ -7,8 +7,10 @@ import { registerWorkbenchContribution2, WorkbenchPhase } from '../../../common/
 import { ClaudeCodeGroupSizeContribution } from './claudeCodeGroupSize.js';
 import { ClaudeCodeOnboardingContribution } from './claudeCodeOnboarding.js';
 import { MicrophoneContribution } from './microphone.js';
+import { WhatsNewContribution } from './whatsNew.js';
 import './localAgentActions.js';
 
 registerWorkbenchContribution2(ClaudeCodeOnboardingContribution.ID, ClaudeCodeOnboardingContribution, WorkbenchPhase.Eventually);
 registerWorkbenchContribution2(ClaudeCodeGroupSizeContribution.ID, ClaudeCodeGroupSizeContribution, WorkbenchPhase.AfterRestored);
 registerWorkbenchContribution2(MicrophoneContribution.ID, MicrophoneContribution, WorkbenchPhase.AfterRestored);
+registerWorkbenchContribution2(WhatsNewContribution.ID, WhatsNewContribution, WorkbenchPhase.Eventually);

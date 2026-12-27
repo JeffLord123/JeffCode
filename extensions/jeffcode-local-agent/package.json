@@ -77,6 +77,13 @@
           "scope": "machine",
           "pattern": "^([a-z]{2}|auto)?$",
           "description": "%config.dictationLanguage%"
+        },
+        "jeffcode.localAgent.keepConversations": {
+          "type": "integer",
+          "default": 0,
+          "minimum": 0,
+          "scope": "machine",
+          "description": "%config.keepConversations%"
         }
       }
     },

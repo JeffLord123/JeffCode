@@ -80,15 +80,28 @@ export class Transcript {
 		return !this._rows.size;
 	}
 
-	reset(items: readonly TranscriptItem[]): void {
+	/** Where it is scrolled to, unless it follows the last line. */
+	get position(): number | undefined {
+		return this._following ? undefined : this.element.scrollTop;
+	}
+
+	/** Shows other messages; their activity is told after that. */
+	reset(items: readonly TranscriptItem[], position?: number): void {
 		this._rows.clear();
+		this._dirty.clear();
 		this._turns = [];
+		this._activity = undefined;
 		this._content.replaceChildren();
-		this._following = true;
 		for (const item of items) {
 			this.set(item);
 		}
 		this._measureQuestions();
+		this._following = position === undefined;
+		if (position === undefined) {
+			this._follow();
+		} else {
+			this.element.scrollTop = position;
+		}
 	}
 
 	/** What the agent is doing now, told on the line that holds its work. */
@@ -163,7 +176,7 @@ export class Transcript {
 		const steps = turn.rows.filter((row, index) => index <= last && (isStep(row) || row.item.kind === 'text'));
 		place(turn.steps, steps);
 		place(turn.answer, turn.rows.filter(row => !steps.includes(row)));
-		turn.work.classList.toggle('empty', !steps.length);
+		turn.work.classList.toggle('no-steps', !steps.length);
 	}
 
 	private _renderSummary(turn: ITurnView | undefined): void {
@@ -177,7 +190,7 @@ export class Transcript {
 		if (working && this._activity) {
 			const { kind, since } = this._activity;
 			const activities = {
-				loading: this._strings.activityLoading, reading: this._strings.activityReading, thinking: this._strings.activityThinking,
+				loading: this._strings.activityLoading, queued: this._strings.activityQueued, reading: this._strings.activityReading, thinking: this._strings.activityThinking,
 				writing: this._strings.activityWriting, running: this._strings.activityRunning, waiting: this._strings.activityWaiting, compacting: this._strings.activityCompacting,
 			};
 			const tool = kind === 'running' ? tools.findLast(candidate => candidate.status === 'running') : undefined;

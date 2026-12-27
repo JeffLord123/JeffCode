@@ -8,24 +8,23 @@ import { promises as fs } from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { AdapterServer } from './adapterServer';
-import { checkMentions, convertDropped, createPrompt, openMention, ProjectFiles, readDropped } from './attachments';
+import { checkMentions, convertDropped, openMention, ProjectFiles, readDropped } from './attachments';
 import { ClaudeHarness } from './claudeHarness';
-import { ConversationStore } from './conversationStore';
+import { Conversation, IConversationHost, IConversationOptions, toMessage } from './conversation';
+import { ConversationArchive, ConversationStore } from './conversationStore';
 import { Dictation } from './dictation';
-import { FileHistory } from './fileHistory';
-import { IHarness, ITurnSink, IWorkspace } from './harness';
-import { autoLanguage, detectLanguage, languageCodes, languageName, readSystemLanguage } from './language';
+import { IHarness } from './harness';
+import { autoLanguage, languageCodes, languageName, readSystemLanguage } from './language';
 import { ILocalModel, listModels, lmStudioUrl, startServer } from './lmStudio';
-import { findMentions, rankFiles } from './mentions';
+import { rankFiles } from './mentions';
 import { ModelHolder } from './modelHolder';
 import { ModelLeases } from './modelLeases';
 import { NativeHarness } from './nativeHarness';
-import { ActivityKind, ApprovalAnswer, CountersView, HarnessId, IActivity, IDraft, IImage, IModelSettingsView, IPanelState, ISettingsChange, IUsage, IUserItem, MessageFromPanel, MessageToPanel, ModelOrder, PermissionMode, TranscriptItem } from './protocol';
+import { CountersView, HarnessId, IImage, IMemoryNeed, IModelSettingsView, IPanelState, ISettingsChange, ISystemStats, MessageFromPanel, MessageToPanel, ModelOrder, PermissionMode } from './protocol';
 import { getStrings } from './strings';
 import { IAgentLoad, readVram, SystemStats } from './systemStats';
 import { MemoryNeeds, guessNeed } from './memoryNeeds';
 import { ModelSettings } from './modelSettings';
-import { createTitle } from './titles';
 
 export const viewId = 'jeffcode.localAgent.view';
 const claudeCodeExtension = 'anthropic.claude-code';
@@ -36,26 +35,36 @@ const modelOrderKey = 'modelOrder';
 const countersKey = 'counters';
 /** The language each model last answered in, for those that do not follow the one they are told. */
 const otherLanguagesKey = 'otherLanguages';
+/** The conversations that were open, to open them again with the project. */
+const tabsKey = 'tabs';
 const maxFoundFiles = 30;
-const maxRecap = 20_000;
-/** The speed is shown again after this many ms while the model writes. */
-const speedInterval = 500;
+/** Old conversations are looked for this long after the start, in ms: it can wait. */
+const cleanDelay = 60_000;
+/** What was read of the graphics card is not trusted for longer, in ms. */
+const statsLife = 5000;
 /** Commands of the workbench, which can use the microphone; webviews cannot. */
 const microphone = { start: '_jeffcode.microphone.start', stop: '_jeffcode.microphone.stop', cancel: '_jeffcode.microphone.cancel' };
 
-function toMessage(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
+interface ISavedTabs {
+	readonly tabs: readonly { readonly id: string; readonly title: string }[];
+	/** The one that was on the screen. */
+	readonly shown: string | undefined;
 }
 
-/** The Local Agent panel: one conversation at a time with a model of LM Studio. */
-export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable {
+/** The Local Agent panel: conversations with models of LM Studio, one tab each. */
+export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable, IConversationHost {
 
 	private readonly _disposables: vscode.Disposable[] = [];
 	private readonly _adapter = new AdapterServer(lmStudioUrl);
-	private readonly _models: ModelHolder;
+	readonly models: ModelHolder;
 	private readonly _dictation: Dictation;
-	private readonly _store: ConversationStore;
-	private readonly _stats = new SystemStats(() => this._agentLoad, stats => this._post({ type: 'stats', stats }));
+	readonly store: ConversationStore;
+	private readonly _archive: ConversationArchive;
+	private readonly _stats = new SystemStats(() => this._agentLoad, stats => {
+		this._lastStats = { stats, date: Date.now() };
+		this._post({ type: 'stats', stats });
+	});
+	private _lastStats: { readonly stats: ISystemStats; readonly date: number } | undefined;
 	private readonly _settings: ModelSettings;
 	private readonly _needs: MemoryNeeds;
 	private _view: vscode.WebviewView | undefined;
@@ -63,58 +72,54 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 	private _installed: readonly ILocalModel[] | undefined;
 	private _modelsError: string | undefined;
 	private _listing: Promise<void> | undefined;
-	private _model: string | undefined;
-	private _harnessId: HarnessId;
-	private _mode: PermissionMode;
+	private _defaultModel: string | undefined;
 
 	private _systemLanguage = 'en';
 	private readonly _projectFiles = new ProjectFiles();
 
-	private _conversationId: string = randomUUID();
-	private _title: string | undefined;
-	private _fileHistory: FileHistory;
-	private _naming: AbortController | undefined;
-	private _items: TranscriptItem[] = [];
-	private _session: unknown;
-	private _harness: IHarness | undefined;
-	private _turn: { readonly abort: AbortController; readonly done: Promise<void> } | undefined;
-	private _activity: IActivity | undefined;
-	private _usage: IUsage | undefined;
-	private readonly _questions = new Map<string, (answer: ApprovalAnswer) => void>();
+	private _conversations: Conversation[];
+	/** The conversation on the screen. */
+	private _shown: Conversation;
+	private _savedTabs = '';
 	private _isRecording = false;
 
 	constructor(private readonly _context: vscode.ExtensionContext) {
 		const storage = _context.globalStorageUri.fsPath;
-		this._models = new ModelHolder(new ModelLeases(path.join(storage, 'leases')), readVram, () => this._postState());
+		this.models = new ModelHolder(new ModelLeases(path.join(storage, 'leases')), readVram, (key, settings) => this._hasRoom(key, settings), () => this._postState());
 		this._settings = new ModelSettings(_context.globalState);
 		this._needs = new MemoryNeeds(_context.globalState, () => this._postState());
 		this._dictation = new Dictation(path.join(storage, 'dictation'));
-		this._store = new ConversationStore(path.join((_context.storageUri ?? _context.globalStorageUri).fsPath, 'conversations'));
-		this._fileHistory = new FileHistory(this._store.historyDirectory(this._conversationId));
+		this.store = new ConversationStore(path.join((_context.storageUri ?? _context.globalStorageUri).fsPath, 'conversations'));
+		const workspaces = _context.storageUri ? path.dirname(path.dirname(_context.storageUri.fsPath)) : path.join(path.dirname(path.dirname(storage)), 'workspaceStorage');
+		this._archive = new ConversationArchive(workspaces, path.basename(storage), this.store);
 		void readSystemLanguage().then(language => {
 			this._systemLanguage = language;
 			this._postState();
 		});
 		void fs.rm(this._picturesDirectory, { recursive: true, force: true });
-		this._model = _context.globalState.get<string>(lastModelKey);
-		this._harnessId = _context.globalState.get<HarnessId>(harnessKey, 'jeffcode');
-		this._mode = _context.workspaceState.get<PermissionMode>(modeKey, 'ask');
+		this._defaultModel = _context.globalState.get<string>(lastModelKey);
+		const saved = _context.workspaceState.get<ISavedTabs>(tabsKey);
+		this._conversations = (saved?.tabs ?? []).map(tab => this._create({ saved: tab }));
+		this._shown = this._conversations.find(({ id }) => id === saved?.shown) ?? this._conversations[0] ?? this._create();
+		if (!this._conversations.length) {
+			this._conversations.push(this._shown);
+		}
+		const cleaning = setTimeout(() => this._clean(false).catch(() => { /* The next window tries again. */ }), cleanDelay);
 		this._disposables.push(
-			this._adapter, this._stats, this._dictation, this._needs,
+			this._adapter, this._stats, this._dictation, this._needs, new vscode.Disposable(() => clearTimeout(cleaning)),
 			vscode.workspace.onDidChangeWorkspaceFolders(() => this._postState()),
 			vscode.workspace.onDidChangeConfiguration(event => event.affectsConfiguration('jeffcode.localAgent') && this._postState()),
 		);
 	}
 
 	dispose(): void {
-		this._harness?.dispose();
 		vscode.Disposable.from(...this._disposables).dispose();
 	}
 
-	/** Stops the agent and frees the memory of its model. */
+	/** Stops the agents and frees the memory of their models. */
 	async stopAll(): Promise<void> {
-		await this._stop();
-		await this._models.release();
+		await Promise.all(this._conversations.map(conversation => conversation.close()));
+		await this.models.releaseAll();
 	}
 
 	async focus(): Promise<void> {
@@ -123,8 +128,7 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 	}
 
 	async startNew(): Promise<void> {
-		await this._stop();
-		this._reset();
+		await this._openNew();
 		await this.focus();
 	}
 
@@ -134,10 +138,10 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 		view.webview.options = { enableScripts: true, localResourceRoots: [media] };
 		view.webview.html = this._createHtml(view.webview, media);
 		const store = vscode.Disposable.from(
-			view.webview.onDidReceiveMessage((message: MessageFromPanel) => this._handle(message).catch(error => this._notice(toMessage(error), true))),
+			view.webview.onDidReceiveMessage((message: MessageFromPanel) => this._handle(message).catch(error => this._shown.notice(toMessage(error), true))),
 			view.onDidChangeVisibility(() => {
 				this._stats.setActive(view.visible);
-				if (view.visible && !this._turn) {
+				if (view.visible && !this._shown.isRunning) {
 					void this._listModels(false);
 				}
 			}),
@@ -156,67 +160,85 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 
 	private _postState(): void {
 		const toView = (code: string) => ({ code, name: code === autoLanguage ? '' : languageName(code, vscode.env.language) });
-		const otherLanguage = this._model && this._context.globalState.get<Record<string, string>>(otherLanguagesKey)?.[this._model];
-		const settings = this._modelSettings;
-		if (this._model && settings) {
-			this._needs.ask([{ model: this._model, ...settings }]);
+		const conversation = this._shown;
+		const { model, harness } = conversation;
+		const otherLanguage = model && this._context.globalState.get<Record<string, string>>(otherLanguagesKey)?.[model];
+		const settings = this.getSettings(model, harness);
+		if (model && settings) {
+			this._needs.ask([{ model, ...settings }]);
 		}
 		const state: IPanelState = {
-			title: this._shownTitle,
+			tabs: this._conversations.map(({ view }) => view), conversation: conversation.id,
 			modelOrder: this._context.globalState.get<ModelOrder>(modelOrderKey, 'size'),
-			language: toView(this._language),
+			language: toView(this.language),
 			languages: [...new Set([this._systemLanguage, ...languageCodes])].map(toView),
-			otherLanguage: otherLanguage && otherLanguage !== this._language ? languageName(otherLanguage, vscode.env.language) : undefined,
-			models: this._installed?.map(model => ({
-				key: model.key, name: model.name, size: model.size, seesImages: model.seesImages, usesTools: model.usesTools, loaded: model.loaded.length > 0,
-				need: this._needs.get({ model: model.key, ...this._settings.get(model, this._harnessId) }) ?? guessNeed(model.size),
-				description: [model.parameters, model.quantization, vscode.l10n.t("{0} GB", (model.size / 1e9).toFixed(1))].filter(part => !!part).join(' · '),
+			otherLanguage: otherLanguage && otherLanguage !== this.language ? languageName(otherLanguage, vscode.env.language) : undefined,
+			models: this._installed?.map(installed => ({
+				key: installed.key, name: installed.name, size: installed.size, seesImages: installed.seesImages, usesTools: installed.usesTools, loaded: installed.loaded.length > 0,
+				need: this._getNeed(installed, this._settings.get(installed, harness)),
+				description: [installed.parameters, installed.quantization, vscode.l10n.t("{0} GB", (installed.size / 1e9).toFixed(1))].filter(part => !!part).join(' · '),
 			})),
 			modelsError: this._modelsError,
-			model: this._model,
-			harness: this._harnessId,
-			mode: this._mode,
+			model, harness,
+			mode: conversation.mode,
 			project: this._folder?.name,
-			activity: this._activity,
-			usage: this._usage,
-			holdsModel: this._models.isHolding,
-			settings, internet: this._internet,
+			activity: conversation.activity,
+			usage: conversation.usage,
+			holdsModel: this.models.isHolding,
+			settings, internet: this.internet,
 			counters: this._context.globalState.get<CountersView>(countersKey, 'graphs'),
 			freeAfter: this._configuration.get<number>('freeMemoryAfter', 15),
 			dictationLanguage: this._configuration.get<string>('dictationLanguage', ''),
+			keepConversations: this._keepDays,
 		};
 		this._post({ type: 'state', state });
+		this._saveTabs();
 	}
 
-	private get _modelSettings(): IModelSettingsView | undefined {
-		const model = this._installed?.find(candidate => candidate.key === this._model);
-		return model && this._settings.get(model, this._harnessId);
+	getSettings(key: string | undefined, harness: HarnessId): IModelSettingsView | undefined {
+		const model = this._installed?.find(candidate => candidate.key === key);
+		return model && this._settings.get(model, harness);
+	}
+
+	private _getNeed(model: ILocalModel, settings: IModelSettingsView): IMemoryNeed {
+		return this._needs.get({ model: model.key, ...settings }) ?? guessNeed(model.size);
+	}
+
+	/** Whether a model fits next to those in memory, on the graphics card and beside it. When it is not known, it is said not to. */
+	private _hasRoom(key: string, settings: IModelSettingsView): boolean {
+		const model = this._installed?.find(candidate => candidate.key === key);
+		const { stats, date } = this._lastStats ?? {};
+		if (!model || !stats?.gpu || !date || Date.now() - date >= statsLife) {
+			return false;
+		}
+		const { gpu, total } = this._getNeed(model, settings);
+		return gpu < stats.gpu.vram.total - stats.gpu.vram.used && total - gpu < stats.ram.total - stats.ram.used;
 	}
 
 	/** Whether the user lets the agent look on the web; a project cannot turn it on. */
-	private get _internet(): boolean {
+	get internet(): boolean {
 		return this._configuration.get<boolean>('internet', false);
 	}
 
-	/** Whether the agent can look at the project by itself. */
-	private get _canRead(): boolean {
-		return this._mode !== 'chat';
-	}
-
 	private get _agentLoad(): IAgentLoad {
-		const { held } = this._models;
-		const vram = held && (held.vram || this._installed?.filter(model => model.key === held.key).map(model => this._needs.get({ model: model.key, ...this._settings.get(model, this._harnessId) })?.gpu ?? 0)[0]);
-		const kind = this._activity?.kind;
-		const isWorking = this._adapter.isBusy || !!this._naming || kind === 'reading' || kind === 'thinking' || kind === 'writing' || kind === 'compacting';
-		return { vram: vram ?? 0, holdsModel: !!held, isWorking };
+		const { held } = this.models;
+		const vram = held.map(({ key, vram }) => {
+			const settings = this.getSettings(key, 'jeffcode');
+			return vram || settings && this._needs.get({ model: key, ...settings })?.gpu || 0;
+		});
+		return {
+			vram: vram.reduce((sum, size) => sum + size, 0), holdsModel: held.length > 0,
+			isWorking: this._adapter.isBusy || this._conversations.some(({ isWorking }) => isWorking),
+		};
 	}
 
 	private async _configure(change: ISettingsChange): Promise<void> {
-		const { contextLength, gpu, effort, internet, counters, freeAfter, dictationLanguage } = change;
+		const { contextLength, gpu, effort, internet, counters, freeAfter, dictationLanguage, keepConversations } = change;
+		const { model } = this._shown;
 		const update = (key: string, value: boolean | number | string) => this._configuration.update(key, value, vscode.ConfigurationTarget.Global);
-		if (this._model) {
+		if (model) {
 			// The model is loaded again with them for the next message.
-			await this._settings.change(this._model, {
+			await this._settings.change(model, {
 				...(contextLength === undefined ? {} : { contextLength }), ...(effort === undefined ? {} : { effort }),
 				...(gpu === undefined ? {} : { gpu: gpu === 'auto' ? undefined : gpu }),
 			});
@@ -230,61 +252,17 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 		if (dictationLanguage !== undefined) {
 			await update('dictationLanguage', dictationLanguage);
 		}
+		if (keepConversations !== undefined && await this._clean(true, keepConversations)) {
+			await update('keepConversations', keepConversations);
+		}
 		if (counters) {
 			await this._context.globalState.update(countersKey, counters);
 		}
 		this._postState();
 	}
 
-	private _createWorkspace(model: IWorkspace['model'], language: string | undefined): IWorkspace {
-		return { model, language, folder: this._folder?.uri.fsPath, mode: () => this._mode, internet: () => this._internet, effort: this._modelSettings?.effort };
-	}
-
-	private async _postContext(): Promise<void> {
-		const contextLength = this._usage?.contextLength ?? this._modelSettings?.contextLength ?? 0;
-		this._post({ type: 'context', context: { contextLength, parts: await this._harness?.describeContext(contextLength) ?? [], canCompact: !this._turn && this._items.some(item => item.kind === 'text') } });
-	}
-
-	private async _compact(): Promise<void> {
-		const { _model: model, _modelSettings: settings } = this;
-		if (this._turn || !model || !settings || !this._items.length) {
-			return;
-		}
-		const abort = new AbortController();
-		let finish = () => { };
-		this._turn = { abort, done: new Promise<void>(resolve => finish = resolve) };
-		this._naming?.abort();
-		this._setActivity('compacting');
-		try {
-			const harness = this._harness ??= await this._createHarness();
-			const ready = await this._models.acquire(model, settings, () => this._setActivity('loading'), abort.signal);
-			await harness.compact(this._createWorkspace(ready, this._language === autoLanguage ? undefined : this._language), this._createSink(ready.contextLength), abort.signal);
-			if (!abort.signal.aborted) {
-				const before = this._usage?.contextTokens;
-				const parts = await harness.describeContext(ready.contextLength);
-				const contextTokens = parts?.filter(({ kind }) => kind !== 'free' && kind !== 'reserved').reduce((sum, { tokens }) => sum + tokens, 0);
-				this._usage = contextTokens === undefined ? undefined : { contextTokens, contextLength: ready.contextLength, tokensPerSecond: this._usage?.tokensPerSecond };
-				const count = (tokens: number) => tokens.toLocaleString(vscode.env.language);
-				this._notice(before && contextTokens !== undefined && contextTokens < before
-					? vscode.l10n.t("The conversation was summarized for the model: {0} tokens instead of {1}. You still see all of it here.", count(contextTokens), count(before))
-					: vscode.l10n.t("The conversation was summarized for the model. You still see all of it here."), false);
-			}
-		} catch (error) {
-			if (!abort.signal.aborted) {
-				this._notice(toMessage(error), true);
-			}
-		} finally {
-			this._turn = undefined;
-			this._setActivity(undefined);
-			this._models.startIdleTimer();
-			await this._save().catch(() => { /* The conversation goes on, it is only missing from the history. */ });
-			finish();
-			await this._postContext();
-		}
-	}
-
 	/** The language of the answers: the one that was chosen, or the one of the system. */
-	private get _language(): string {
+	get language(): string {
 		return this._configuration.get<string>('language') || this._systemLanguage;
 	}
 
@@ -297,6 +275,10 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 		return path.join((this._context.storageUri ?? this._context.globalStorageUri).fsPath, 'pictures');
 	}
 
+	get folder(): string | undefined {
+		return this._folder?.uri.fsPath;
+	}
+
 	/** The project the agent works in: the one of the active file, or the first one. */
 	private get _folder(): vscode.WorkspaceFolder | undefined {
 		const folders = vscode.workspace.workspaceFolders?.filter(folder => folder.uri.scheme === 'file') ?? [];
@@ -306,68 +288,71 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 	}
 
 	private async _handle(message: MessageFromPanel): Promise<void> {
+		const shown = this._shown;
 		switch (message.type) {
 			case 'ready':
-				this._post({ type: 'transcript', items: this._items });
-				this._postState();
+				await this._show(this._shown);
 				await this._listModels(false);
 				break;
 			case 'send':
-				await this._send(message.draft);
+				await shown.send(message.draft);
 				break;
 			case 'stop':
-				await this._stop();
+				await shown.stop();
 				break;
 			case 'answer':
-				this._questions.get(message.id)?.(message.answer);
+				shown.answer(message.id, message.answer);
 				break;
 			case 'new':
-				await this._stop();
-				this._reset();
+				await this._openNew();
+				break;
+			case 'showTab': {
+				const conversation = this._conversations.find(({ id }) => id === message.id);
+				if (conversation) {
+					await this._show(conversation);
+				}
+				break;
+			}
+			case 'closeTab':
+				await this._closeTab(message.id);
 				break;
 			case 'model':
-				if (!this._turn && message.key !== this._model) {
-					this._model = message.key;
-					this._usage = undefined;
+				if (!shown.isRunning && message.key !== shown.model) {
+					this._defaultModel = message.key;
+					shown.setModel(message.key);
 					await this._context.globalState.update(lastModelKey, message.key);
-					this._postState();
-					await this._models.release();
+					await this.models.releaseIdle(key => this._conversations.some(({ model }) => model === key));
 				}
 				break;
 			case 'harness':
-				if (!this._turn && message.harness !== this._harnessId) {
-					this._harnessId = message.harness;
+				if (!shown.isRunning && message.harness !== shown.harness) {
 					await this._context.globalState.update(harnessKey, message.harness);
-					// The sessions of the two are not made the same way.
-					this._reset();
+					if (shown.isEmpty) {
+						shown.setHarness(message.harness);
+					} else {
+						await this._add(this._create());
+					}
 				}
 				break;
 			case 'mode':
-				await this._setMode(message.mode);
+				await shown.setMode(message.mode);
 				break;
 			case 'refreshModels':
 				await this._listModels(true);
 				break;
 			case 'freeMemory':
-				if (!this._turn) {
-					await this._models.release();
-					await this._listModels(false);
-				}
+				await this.models.releaseIdle();
+				await this._listModels(false);
 				break;
 			case 'listHistory':
-				this._post({ type: 'history', conversations: await this._store.list() });
+				this._post({ type: 'history', conversations: await this.store.list() });
 				break;
 			case 'openConversation':
-				await this._openConversation(message.id);
+				await this._openConversation(message.id, message.keepTab);
 				break;
 			case 'deleteConversation':
-				await this._store.delete(message.id);
-				if (message.id === this._conversationId) {
-					await this._stop();
-					await this._store.delete(message.id);
-					this._reset();
-				}
-				this._post({ type: 'history', conversations: await this._store.list() });
+				await this._deleteConversation(message.id);
+				this._post({ type: 'history', conversations: await this.store.list() });
 				break;
 			case 'dictate':
 				await this._dictate(message.action);
@@ -383,11 +368,11 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 			case 'findFiles': {
 				const folder = this._folder?.uri.fsPath;
 				const files = folder ? await this._projectFiles.list(folder) : [];
-				this._post({ type: 'files', query: message.query, paths: rankFiles(files, message.query, maxFoundFiles, this._canRead) });
+				this._post({ type: 'files', query: message.query, paths: rankFiles(files, message.query, maxFoundFiles, shown.canRead) });
 				break;
 			}
 			case 'checkMentions':
-				this._post({ type: 'mentions', asked: message.paths, found: await checkMentions(message.paths, this._folder?.uri.fsPath, this._canRead) });
+				this._post({ type: 'mentions', asked: message.paths, found: await checkMentions(message.paths, this.folder, shown.canRead) });
 				break;
 			case 'attachFile': {
 				const folder = this._folder;
@@ -400,19 +385,26 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 				}
 				break;
 			case 'undo':
-				await this._undo(message.id, message.files);
+				await shown.undo(message.id, message.files);
 				break;
 			case 'configure':
 				await this._configure(message.change);
 				break;
 			case 'measureModels':
-				this._needs.ask(this._installed?.map(model => ({ model: model.key, ...this._settings.get(model, this._harnessId) })) ?? []);
+				this._needs.ask(this._installed?.map(model => ({ model: model.key, ...this._settings.get(model, shown.harness) })) ?? []);
 				break;
 			case 'readContext':
-				await this._postContext();
+				await shown.postContext();
 				break;
 			case 'compact':
-				await this._compact();
+				await shown.compact();
+				break;
+			case 'measureStorage':
+				this._post({ type: 'storage', use: await this._archive.measure() });
+				break;
+			case 'showStorage':
+				await fs.mkdir(this.store.directory, { recursive: true });
+				await vscode.env.openExternal(vscode.Uri.file(this.store.directory));
 				break;
 			case 'modelOrder':
 				await this._context.globalState.update(modelOrderKey, message.order);
@@ -444,95 +436,165 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 		await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(file));
 	}
 
-	/** Goes back to before a message of the user, and gives it back to be changed. */
-	private async _undo(id: string, files: boolean): Promise<void> {
-		await this._stop();
-		const index = this._items.findIndex(item => item.id === id);
-		const message = this._items[index];
-		if (message?.kind !== 'user') {
-			return;
-		}
-		const turns = new Set(this._items.slice(index).filter(item => item.kind === 'user').map(item => item.id));
-		if (files && !await this._restoreFiles(turns)) {
-			return;
-		}
-		const previous = this._items.slice(0, index).findLast(item => item.kind === 'user');
-		await this._fileHistory.merge(turns, previous?.id);
-		const harness = this._harness ??= await this._createHarness();
-		harness.undo(turns);
-		this._naming?.abort();
-		this._items = this._items.slice(0, index);
-		this._usage = undefined;
-		this._post({ type: 'transcript', items: this._items });
-		this._postState();
-		this._post({ type: 'draft', draft: { text: message.text, images: message.images, documents: message.documents ?? [] } });
-		if (this._items.length) {
-			await this._save();
-		} else {
-			await this._store.delete(this._conversationId);
-			this._reset();
+	post(conversation: Conversation, message: MessageToPanel): void {
+		if (this.isShown(conversation)) {
+			this._post(message);
 		}
 	}
 
-	/** Returns whether the files are as they were before these messages. */
-	private async _restoreFiles(turns: ReadonlySet<string>): Promise<boolean> {
-		const plan = await this._fileHistory.plan(turns);
-		const names = (list: readonly string[]) => list.map(file => vscode.workspace.asRelativePath(file, false)).join('\n');
-		const touched = new Set(plan.files.map(({ file }) => vscode.Uri.file(file).toString()));
-		const unsaved = vscode.workspace.textDocuments.filter(document => document.isDirty && touched.has(document.uri.toString()));
-		if (unsaved.length) {
-			void vscode.window.showWarningMessage(vscode.l10n.t("Save or close these files first, they have changes that are not saved:"), { modal: true, detail: names(unsaved.map(document => document.uri.fsPath)) });
-			return false;
+	isShown(conversation: Conversation): boolean {
+		return conversation === this._shown;
+	}
+
+	didChange(): void {
+		this._postState();
+	}
+
+	async didChangeMode(mode: PermissionMode): Promise<void> {
+		await this._context.workspaceState.update(modeKey, mode);
+	}
+
+	get defaultModel(): string | undefined {
+		return this._defaultModel;
+	}
+
+	async findModel(key: string | undefined): Promise<ILocalModel> {
+		if (!this._installed) {
+			await this._listModels(true);
 		}
-		if (plan.changedSince.length) {
-			const confirm = vscode.l10n.t("Undo Anyway");
-			const choice = await vscode.window.showWarningMessage(vscode.l10n.t("These files also changed after the agent. Those changes will be lost:"), { modal: true, detail: names(plan.changedSince) }, confirm);
+		const find = (wanted: string | undefined) => this._installed?.find(candidate => candidate.key === wanted);
+		const model = find(key) ?? find(this._defaultModel);
+		if (!model) {
+			throw new Error(this._modelsError ?? vscode.l10n.t("Choose a model first."));
+		}
+		return model;
+	}
+
+	private _create(options?: Pick<IConversationOptions, 'saved'>): Conversation {
+		return new Conversation(this, {
+			harness: this._context.globalState.get<HarnessId>(harnessKey, 'jeffcode'),
+			mode: this._context.workspaceState.get<PermissionMode>(modeKey, 'ask'), ...options,
+		});
+	}
+
+	/** Puts a conversation on the screen. The others go on behind. */
+	private async _show(conversation: Conversation): Promise<void> {
+		this._shown = conversation;
+		if (!await conversation.load()) {
+			await this._remove(conversation); // It was deleted from another window.
+			return;
+		}
+		if (this.isShown(conversation)) { // Another tab may have been chosen in the meantime.
+			this._forgetMissingModels();
+			this._post({ type: 'transcript', conversation: conversation.id, items: conversation.items });
+			conversation.didShow();
+			this._postState();
+		}
+	}
+
+	/** Adds a tab next to the one on the screen. */
+	private async _add(conversation: Conversation): Promise<void> {
+		this._conversations.splice(this._conversations.indexOf(this._shown) + 1, 0, conversation);
+		await this._show(conversation);
+	}
+
+	private async _openNew(): Promise<void> {
+		const empty = this._conversations.find(({ isEmpty }) => isEmpty);
+		await (empty ? this._show(empty) : this._add(this._create()));
+	}
+
+	private async _openConversation(id: string, keepTab: boolean): Promise<void> {
+		const open = this._conversations.find(conversation => conversation.id === id);
+		if (open) {
+			await this._show(open);
+			return;
+		}
+		const summary = (await this.store.list()).find(candidate => candidate.id === id);
+		if (summary) {
+			const replaced = this._shown.isEmpty && !keepTab ? this._shown : undefined;
+			await this._add(this._create({ saved: summary }));
+			if (replaced) {
+				await this._remove(replaced);
+			}
+		}
+	}
+
+	private async _closeTab(id: string): Promise<void> {
+		const conversation = this._conversations.find(candidate => candidate.id === id);
+		if (conversation?.isRunning) {
+			const confirm = vscode.l10n.t("Stop and Close");
+			const choice = await vscode.window.showWarningMessage(vscode.l10n.t("The agent is still working in this conversation. Stop it?"), { modal: true, detail: vscode.l10n.t("The conversation stays in the history.") }, confirm);
+			if (choice !== confirm) {
+				return;
+			}
+		}
+		if (conversation) {
+			await this._remove(conversation);
+			await conversation.close();
+		}
+	}
+
+	private async _deleteConversation(id: string): Promise<void> {
+		const conversation = this._conversations.find(candidate => candidate.id === id);
+		if (conversation) {
+			await this._remove(conversation);
+			await conversation.delete();
+		} else {
+			await this.store.delete(id);
+		}
+	}
+
+	/** Takes a tab away. There is always one left. */
+	private async _remove(conversation: Conversation): Promise<void> {
+		const index = this._conversations.indexOf(conversation);
+		if (index < 0) {
+			return;
+		}
+		this._conversations.splice(index, 1);
+		if (!this._conversations.length) {
+			this._conversations.push(this._create());
+		}
+		if (this.isShown(conversation)) {
+			await this._show(this._conversations[Math.min(index, this._conversations.length - 1)]);
+		} else {
+			this._postState();
+		}
+	}
+
+	private _saveTabs(): void {
+		const tabs = this._conversations.filter(({ isEmpty }) => !isEmpty).map(({ id, title }) => ({ id, title: title ?? '' }));
+		const saved: ISavedTabs = { tabs, shown: tabs.some(({ id }) => id === this._shown.id) ? this._shown.id : undefined };
+		const text = JSON.stringify(saved);
+		if (text !== this._savedTabs) {
+			this._savedTabs = text;
+			void this._context.workspaceState.update(tabsKey, saved);
+		}
+	}
+
+	private get _keepDays(): number {
+		return this._configuration.get<number>('keepConversations', 0);
+	}
+
+	/**
+	 * Deletes the conversations that were not used for too long, in every project.
+	 * @param ask whether the user has to agree first. Returns `false` when they do not.
+	 */
+	private async _clean(ask: boolean, days = this._keepDays): Promise<boolean> {
+		const expired = await this._archive.findExpired(days, new Set(this._conversations.map(({ id }) => id)));
+		if (ask && expired.length) {
+			const confirm = vscode.l10n.t("Delete");
+			const choice = await vscode.window.showWarningMessage(
+				expired.length === 1 ? vscode.l10n.t("1 conversation is older than that. Delete it now?") : vscode.l10n.t("{0} conversations are older than that. Delete them now?", expired.length),
+				{ modal: true, detail: vscode.l10n.t("This includes the conversations of your other projects. It cannot be undone.") }, confirm);
 			if (choice !== confirm) {
 				return false;
 			}
 		}
-		await this._fileHistory.restore(plan, turns);
-		return true;
-	}
-
-	private async _setMode(mode: PermissionMode): Promise<void> {
-		this._mode = mode;
-		this._postState();
-		await this._context.workspaceState.update(modeKey, mode);
-	}
-
-	private _reset(): void {
-		this._harness?.dispose();
-		this._harness = undefined;
-		this._session = undefined;
-		this._naming?.abort();
-		this._setConversation(randomUUID());
-		this._title = undefined;
-		this._items = [];
-		this._usage = undefined;
-		this._post({ type: 'transcript', items: [] });
-		this._postState();
-	}
-
-	private _setConversation(id: string): void {
-		this._conversationId = id;
-		this._fileHistory = new FileHistory(this._store.historyDirectory(id));
-	}
-
-	private async _openConversation(id: string): Promise<void> {
-		const conversation = await this._store.load(id);
-		if (!conversation || id === this._conversationId) {
-			return;
+		await Promise.all(expired.map(({ store, id }) => store.delete(id)));
+		if (ask) {
+			this._post({ type: 'storage', use: await this._archive.measure() });
 		}
-		await this._stop();
-		this._reset();
-		this._setConversation(conversation.id);
-		this._title = conversation.title;
-		this._harnessId = conversation.harness;
-		this._items = [...conversation.items];
-		this._session = conversation.session;
-		this._post({ type: 'transcript', items: this._items });
-		this._postState();
+		return true;
 	}
 
 	/** @param start whether to start the server of LM Studio when it is not running. */
@@ -553,109 +615,28 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 			this._installed = models;
 			this._modelsError = !models ? vscode.l10n.t("LM Studio is not running.")
 				: models.length ? undefined : vscode.l10n.t("No model is installed in LM Studio yet. Download one there, then try again.");
-			if (models?.length && !models.some(model => model.key === this._model)) {
-				this._model = (models.find(model => model.loaded.length) ?? models.find(model => model.usesTools) ?? models[0]).key;
+			if (models?.length && !models.some(model => model.key === this._defaultModel)) {
+				this._defaultModel = (models.find(model => model.loaded.length) ?? models.find(model => model.usesTools) ?? models[0]).key;
 			}
 		} catch (error) {
 			this._installed = undefined;
 			this._modelsError = toMessage(error);
 		}
+		this._forgetMissingModels();
 		this._postState();
 	}
 
-	private async _stop(): Promise<void> {
-		const turn = this._turn;
-		if (turn) {
-			turn.abort.abort();
-			for (const answer of [...this._questions.values()]) {
-				answer('deny');
+	/** The conversations whose model was removed from LM Studio go on with the default one. */
+	private _forgetMissingModels(): void {
+		for (const conversation of this._installed?.length ? this._conversations : []) {
+			if (!this._installed?.some(({ key }) => key === conversation.model)) {
+				conversation.setModel(undefined);
 			}
-			await turn.done;
 		}
-	}
-
-	private async _send(draft: IDraft): Promise<void> {
-		if (this._turn) {
-			return;
-		}
-		const { text, images, documents } = draft;
-		const id = randomUUID();
-		const since = Date.now();
-		const abort = new AbortController();
-		let finish = () => { };
-		this._turn = { abort, done: new Promise<void>(resolve => finish = resolve) };
-		this._naming?.abort();
-		this._setActivity('reading');
-		let started = false;
-		try {
-			if (!this._installed) {
-				await this._listModels(true);
-			}
-			const model = this._installed?.find(candidate => candidate.key === this._model);
-			if (!model) {
-				throw new Error(this._modelsError ?? vscode.l10n.t("Choose a model first."));
-			}
-			if (images.length && !model.seesImages) {
-				throw new Error(vscode.l10n.t("{0} cannot see pictures. Choose a model with the eye icon, or remove the picture.", model.name));
-			}
-			const harness = this._harness ??= await this._createHarness();
-			const folder = this._folder?.uri.fsPath;
-			const history = this._fileHistory;
-			const mentions = await checkMentions(findMentions(text), folder, this._canRead);
-			this._show({ kind: 'user', id, text, images, documents, mentions, canUndo: true });
-			started = true;
-			const ready = await this._models.acquire(model.key, this._settings.get(model, this._harnessId), () => this._setActivity('loading'), abort.signal);
-			const language = this._language === autoLanguage ? detectLanguage(text) : this._language;
-			await harness.run({
-				...this._createWorkspace(ready, language), id, recap: () => this._recap(id),
-				text: await createPrompt(text, documents, folder, ready.contextLength, this._canRead),
-				images: model.seesImages ? [...images, ...documents.flatMap(document => document.pages)] : images,
-				beforeChange: file => history.before(id, file), afterChange: file => history.after(file),
-			}, this._createSink(ready.contextLength), abort.signal);
-			await this._checkLanguage(model.key, id, language);
-			if (!abort.signal.aborted) {
-				void this._name(ready.id, language, model.efforts.length > 0);
-			}
-		} catch (error) {
-			if (!abort.signal.aborted) {
-				this._notice(toMessage(error), true);
-			}
-			if (!started) {
-				this._post({ type: 'draft', draft });
-			}
-		} finally {
-			if (abort.signal.aborted && started) {
-				this._notice(vscode.l10n.t("Stopped."), false);
-			}
-			this._turn = undefined;
-			const message = this._items.find((item): item is IUserItem => item.kind === 'user' && item.id === id);
-			if (message) {
-				this._show({ ...message, duration: Date.now() - since });
-			}
-			this._setActivity(undefined);
-			this._models.startIdleTimer();
-			if (started) {
-				await this._save().catch(() => { /* The conversation goes on, it is only missing from the history. */ });
-			}
-			finish();
-			void this._listModels(false);
-		}
-	}
-
-	/** The conversation before a message, without the work of the agent. */
-	private _recap(id: string): string {
-		return this._items.slice(0, this._items.findIndex(item => item.id === id))
-			.flatMap(item => item.kind === 'user' ? [`User: ${item.text}`] : item.kind === 'text' ? [`You: ${item.text}`] : []).join('\n\n').slice(-maxRecap);
-	}
-
-	/** What the agent wrote since a message. */
-	private _readAnswer(id: string): string {
-		return this._items.slice(this._items.findIndex(item => item.id === id)).map(item => item.kind === 'text' ? item.text : '').join('\n');
 	}
 
 	/** Remembers the models that do not answer in the language they are told, to warn about them. */
-	private async _checkLanguage(model: string, id: string, expected: string | undefined): Promise<void> {
-		const language = detectLanguage(this._readAnswer(id));
+	async didAnswer(model: string, language: string | undefined, expected: string | undefined): Promise<void> {
 		if (language && expected) {
 			const { [model]: known, ...others } = this._context.globalState.get<Record<string, string>>(otherLanguagesKey, {});
 			const other = language === expected ? undefined : language;
@@ -666,35 +647,9 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 		}
 	}
 
-	/** Lets the model name the conversation, once there is something to name. */
-	private async _name(model: string, language: string | undefined, canThink: boolean): Promise<void> {
-		const question = this._items.find((item): item is IUserItem => item.kind === 'user');
-		const answer = question && this._readAnswer(question.id).trim();
-		if (this._title || !question || !answer) {
-			return;
-		}
-		const naming = this._naming = new AbortController();
-		try {
-			const title = await createTitle(model, question.text || question.documents?.[0]?.name || '', answer, language, canThink, naming.signal);
-			if (title && !naming.signal.aborted) {
-				this._title = title;
-				this._postState();
-				if (!this._turn) {
-					await this._save();
-				}
-			}
-		} catch {
-			// The first words of the question are used until the next answer.
-		} finally {
-			if (this._naming === naming) {
-				this._naming = undefined;
-			}
-		}
-	}
-
-	private async _createHarness(): Promise<IHarness> {
-		if (this._harnessId === 'jeffcode') {
-			return new NativeHarness(this._session);
+	async createHarness(id: HarnessId, session: unknown): Promise<IHarness> {
+		if (id === 'jeffcode') {
+			return new NativeHarness(session);
 		}
 		const extension = vscode.extensions.getExtension(claudeCodeExtension);
 		const file = extension && path.join(extension.extensionPath, 'resources', 'native-binary', process.platform === 'win32' ? 'claude.exe' : 'claude');
@@ -704,103 +659,11 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 		}
 		const emptyFolder = path.join(this._context.globalStorageUri.fsPath, 'no-project');
 		await fs.mkdir(emptyFolder, { recursive: true });
-		return new ClaudeHarness({ file, url: await this._adapter.start(), token: this._adapter.token, emptyFolder, setEffort: effort => this._adapter.effort = effort }, this._session);
-	}
-
-	private async _save(): Promise<void> {
-		await this._store.save({
-			id: this._conversationId, title: this._shownTitle ?? vscode.l10n.t("Picture"), date: Date.now(),
-			harness: this._harnessId, items: this._items, session: this._harness?.save(),
-		});
-	}
-
-	/** Until the model finds a name, the first words. */
-	private get _shownTitle(): string | undefined {
-		const question = this._items.find((item): item is IUserItem => item.kind === 'user');
-		return this._title ?? (question?.text.replace(/\s+/g, ' ').trim().substring(0, 80) || undefined);
-	}
-
-	private _setActivity(kind: ActivityKind | undefined): void {
-		if (this._activity?.kind !== kind) {
-			this._activity = kind && { kind, since: Date.now() };
-			this._postState();
-		}
-	}
-
-	private _notice(text: string, error: boolean): void {
-		this._show({ kind: 'notice', id: randomUUID(), text, error });
-	}
-
-	private _show(item: TranscriptItem): void {
-		const index = this._items.findIndex(other => other.id === item.id);
-		if (index < 0) {
-			this._items.push(item);
-		} else {
-			this._items[index] = item;
-		}
-		this._post({ type: 'item', item });
-	}
-
-	private _append(kind: 'text' | 'thinking', text: string): void {
-		const last = this._items.at(-1);
-		if (last?.kind === kind) {
-			this._items[this._items.length - 1] = { ...last, text: last.text + text };
-			this._post({ type: 'append', id: last.id, text });
-		} else if (text.trim()) {
-			this._show({ kind, id: randomUUID(), text });
-		}
-	}
-
-	private _createSink(contextLength: number): ITurnSink {
-		// Models write about one token at a time, which tells their speed until they give it.
-		let count = 0;
-		let since = 0;
-		let shown = 0;
-		const measure = () => {
-			const now = Date.now();
-			if (!count++) {
-				since = shown = now;
-			} else if (now - shown >= speedInterval) {
-				shown = now;
-				this._post({ type: 'speed', tokensPerSecond: (count - 1) / (now - since) * 1000 });
-			}
-		};
-		return {
-			text: text => {
-				measure();
-				this._append('text', text);
-			},
-			thinking: text => {
-				measure();
-				this._append('thinking', text);
-			},
-			tool: tool => this._show({ kind: 'tool', id: tool.id, tool }),
-			ask: tool => new Promise<boolean>(resolve => {
-				if (this._turn?.abort.signal.aborted) {
-					resolve(false);
-					return;
-				}
-				this._questions.set(tool.id, answer => {
-					this._questions.delete(tool.id);
-					if (answer === 'allowEdits') {
-						void this._setMode('edits');
-					}
-					resolve(answer !== 'deny');
-				});
-			}),
-			activity: kind => this._setActivity(kind),
-			usage: (contextTokens, tokensPerSecond) => {
-				count = 0;
-				// Answers of a few words are too short to be timed.
-				this._usage = { contextTokens, contextLength, tokensPerSecond: tokensPerSecond ?? this._usage?.tokensPerSecond };
-				this._postState();
-			},
-			notice: (text, error) => this._notice(text, error),
-		};
+		return new ClaudeHarness({ file, url: await this._adapter.start(), token: this._adapter.token, emptyFolder, setEffort: (model, effort) => this._adapter.efforts.set(model, effort) }, session);
 	}
 
 	private get _dictationLanguage(): string {
-		return this._configuration.get<string>('dictationLanguage') || this._language;
+		return this._configuration.get<string>('dictationLanguage') || this.language;
 	}
 
 	private async _dictate(action: 'start' | 'stop' | 'cancel'): Promise<void> {

@@ -5,12 +5,17 @@
 
 import * as assert from 'assert';
 import { promises as fs } from 'fs';
+import * as http from 'http';
+import { AddressInfo } from 'net';
 import * as os from 'os';
 import * as path from 'path';
+import { AdapterServer } from '../adapterServer';
 import { describeSession, fitMessages } from '../contextWindow';
+import { ConversationArchive, ConversationStore, IConversation } from '../conversationStore';
 import { FileHistory } from '../fileHistory';
 import { detectLanguage, parseLocale } from '../language';
 import { diffLines } from '../lineDiff';
+import { askPatiently, isLoadingRefusal, LoadingRefusal } from '../loadingRefusal';
 import { findMentions, rankFiles, splitMentions } from '../mentions';
 import { IMessage } from '../messages';
 import { AnswerBuilder } from '../messageStream';
@@ -170,6 +175,33 @@ suite('Local agent', () => {
 		}
 	});
 
+	test('keeps the conversations of every project, and finds the old ones', async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), 'jeffcode-agent-'));
+		try {
+			const open = (project: string) => new ConversationStore(path.join(root, project, 'extension', 'conversations'));
+			const [mine, other] = [open('a'), open('b')];
+			const days = (count: number) => Date.now() - count * 24 * 60 * 60 * 1000;
+			const conversation = (id: string, date: number): IConversation => ({ id, title: `The "${id}"`, date, harness: 'jeffcode', items: [], session: undefined });
+			await mine.save(conversation('new', days(1)));
+			await mine.save(conversation('old', days(40)));
+			await mine.save(conversation('open', days(50)));
+			await other.save({ ...conversation('older', days(100)), items: [{ kind: 'text', id: '1', text: 'x'.repeat(10_000) }] });
+			await fs.mkdir(other.historyDirectory('older'), { recursive: true });
+			await fs.writeFile(path.join(other.historyDirectory('older'), 'copy'), 'x'.repeat(5000));
+			await fs.writeFile(path.join(root, 'b', 'extension', 'conversations', 'broken.json'), '{');
+			const archive = new ConversationArchive(root, 'extension', mine);
+			const expired = async (limit: number) => (await archive.findExpired(limit, new Set(['open']))).map(({ id }) => id).sort();
+			const { count, bytes } = await archive.measure();
+			assert.deepStrictEqual({ listed: (await mine.list()).map(({ id, title }) => [id, title]), count, isMeasured: bytes > 15_000 && bytes < 17_000, expired: [await expired(30), await expired(90), await expired(0)] }, {
+				listed: [['new', 'The "new"'], ['old', 'The "old"'], ['open', 'The "open"']], count: 4, isMeasured: true, expired: [['old', 'older'], ['older'], []],
+			});
+			await other.delete('older');
+			assert.deepStrictEqual([await other.list(), (await archive.measure()).count], [[], 3]);
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
 	test('reads the flattened picture of a Photoshop file, and the preview of a raw photo', () => {
 		const number = (value: number, size: number) => {
 			const buffer = Buffer.alloc(size);
@@ -244,6 +276,53 @@ suite('Local agent', () => {
 			[{ kind: 'system', tokens: 50 }, { kind: 'messages', tokens: 150 }, { kind: 'files', tokens: 300 }, { kind: 'reserved', tokens: 2000 }, { kind: 'free', tokens: 7500 }],
 			[{ kind: 'reserved', tokens: 100 }, { kind: 'free', tokens: 0 }],
 		]);
+	});
+
+	test('asks LM Studio again while it refuses because it starts to load a model', async () => {
+		const refusal = { type: 'error', error: { type: 'api_error', message: 'Model does not exist.' } };
+		const asked: string[] = [];
+		const lmStudio = http.createServer((request, response) => {
+			const chunks: Buffer[] = [];
+			request.on('data', chunk => chunks.push(chunk));
+			request.on('end', () => {
+				const body = Buffer.concat(chunks).toString('utf8');
+				asked.push(body);
+				const [status, answer] = body === 'missing' ? [404, { missing: true }] : body === 'broken' ? [500, { broken: true }] : asked.length < 3 ? [500, refusal] : [200, { fine: true }];
+				response.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(answer));
+			});
+		});
+		await new Promise<void>(resolve => lmStudio.listen(0, '127.0.0.1', resolve));
+		const adapter = new AdapterServer(`http://127.0.0.1:${(lmStudio.address() as AddressInfo).port}`);
+		try {
+			const url = await adapter.start();
+			const ask = async (body: string) => {
+				const response = await fetch(url, { method: 'POST', body, headers: { authorization: `Bearer ${adapter.token}` } });
+				return `${response.status} ${await response.text()}`;
+			};
+			let attempts = 0;
+			const abort = new AbortController();
+			const refused = askPatiently(() => Promise.reject(new LoadingRefusal('Model does not exist.')), abort.signal).then(() => 'answered', () => 'stopped');
+			abort.abort();
+			assert.deepStrictEqual([
+				await ask('hello'), await ask('missing'), await ask('broken'), asked,
+				await askPatiently(async () => {
+					if (++attempts < 2) {
+						throw new LoadingRefusal('Model does not exist.');
+					}
+					return attempts;
+				}),
+				await refused,
+				await askPatiently(() => Promise.reject(new Error('other'))).catch(error => (error as Error).message),
+				isLoadingRefusal(500, JSON.stringify(refusal)), isLoadingRefusal(404, JSON.stringify(refusal)),
+			], [
+				'200 {"fine":true}', '404 {"missing":true}', '500 {"broken":true}', ['hello', 'hello', 'hello', 'missing', 'broken'],
+				2, 'stopped', 'other', true, false,
+			]);
+		} finally {
+			adapter.dispose();
+			lmStudio.close();
+			lmStudio.closeAllConnections();
+		}
 	});
 
 	test('reads the results of a search and the text of a page', () => {

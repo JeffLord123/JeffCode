@@ -81,7 +81,7 @@ export type TranscriptItem =
 	| { readonly kind: 'tool'; readonly id: string; readonly tool: IToolView }
 	| { readonly kind: 'notice'; readonly id: string; readonly text: string; readonly error: boolean };
 
-export type ActivityKind = 'loading' | 'reading' | 'thinking' | 'writing' | 'running' | 'waiting' | 'compacting';
+export type ActivityKind = 'loading' | 'queued' | 'reading' | 'thinking' | 'writing' | 'running' | 'waiting' | 'compacting';
 
 export interface IActivity {
 	readonly kind: ActivityKind;
@@ -144,6 +144,8 @@ export interface ISettingsChange {
 	readonly counters?: CountersView;
 	readonly freeAfter?: number;
 	readonly dictationLanguage?: string;
+	/** In days; 0 to keep the conversations for good. */
+	readonly keepConversations?: number;
 }
 
 export interface IModelView {
@@ -167,9 +169,28 @@ export interface ILanguageView {
 	readonly name: string;
 }
 
-export interface IPanelState {
+/** `waiting` for an answer of the user, or `done` since the conversation was last on the screen. */
+export type TabStatus = 'idle' | 'working' | 'waiting' | 'done';
+
+export interface ITabView {
+	readonly id: string;
 	/** Name of the conversation, once it has one. */
 	readonly title: string | undefined;
+	readonly harness: HarnessId;
+	readonly status: TabStatus;
+}
+
+/** What the conversations of all projects take on the disk. */
+export interface IStorageUse {
+	readonly count: number;
+	readonly bytes: number;
+}
+
+export interface IPanelState {
+	/** The conversations that are open. */
+	readonly tabs: readonly ITabView[];
+	/** The one on the screen, which the rest of the state is about. */
+	readonly conversation: string;
 	readonly modelOrder: ModelOrder;
 	/** The language the agent is told to answer in, and those that can be chosen. */
 	readonly language: ILanguageView;
@@ -187,8 +208,8 @@ export interface IPanelState {
 	readonly project: string | undefined;
 	readonly activity: IActivity | undefined;
 	readonly usage: IUsage | undefined;
-	/** Whether JeffCode holds a model in memory for this conversation. */
-	readonly holdsModel: boolean;
+	/** Whether JeffCode holds models in memory; those of agents at work are `busy` and cannot be freed. */
+	readonly holdsModel: 'no' | 'idle' | 'busy';
 	/** Those of the chosen model. */
 	readonly settings: IModelSettingsView | undefined;
 	/** Whether the agent may look on the web. */
@@ -198,6 +219,8 @@ export interface IPanelState {
 	readonly freeAfter: number;
 	/** Empty when it is the one of the answers. */
 	readonly dictationLanguage: string;
+	/** In days; 0 to keep the conversations for good. */
+	readonly keepConversations: number;
 }
 
 /** Something that is used up to a limit, and what the local models take of it. */
@@ -233,7 +256,8 @@ export type DictationState = 'idle' | 'starting' | 'recording' | 'transcribing';
 
 export type MessageToPanel =
 	| { readonly type: 'state'; readonly state: IPanelState }
-	| { readonly type: 'transcript'; readonly items: readonly TranscriptItem[] }
+	/** Shows a conversation, or shows it again. */
+	| { readonly type: 'transcript'; readonly conversation: string; readonly items: readonly TranscriptItem[] }
 	| { readonly type: 'item'; readonly item: TranscriptItem }
 	| { readonly type: 'append'; readonly id: string; readonly text: string }
 	| { readonly type: 'stats'; readonly stats: ISystemStats }
@@ -246,6 +270,7 @@ export type MessageToPanel =
 	/** While the model writes. */
 	| { readonly type: 'speed'; readonly tokensPerSecond: number }
 	| { readonly type: 'context'; readonly context: IContextView }
+	| { readonly type: 'storage'; readonly use: IStorageUse }
 	/** The files of the project that answer a search. */
 	| { readonly type: 'files'; readonly query: string; readonly paths: readonly string[] }
 	/** Those that exist among the files that were asked about. */
@@ -260,13 +285,16 @@ export type MessageFromPanel =
 	| { readonly type: 'stop' }
 	| { readonly type: 'answer'; readonly id: string; readonly answer: ApprovalAnswer }
 	| { readonly type: 'new' }
+	| { readonly type: 'showTab'; readonly id: string }
+	| { readonly type: 'closeTab'; readonly id: string }
 	| { readonly type: 'model'; readonly key: string }
 	| { readonly type: 'harness'; readonly harness: HarnessId }
 	| { readonly type: 'mode'; readonly mode: PermissionMode }
 	| { readonly type: 'refreshModels' }
 	| { readonly type: 'freeMemory' }
 	| { readonly type: 'listHistory' }
-	| { readonly type: 'openConversation'; readonly id: string }
+	/** `keepTab`: the conversation on the screen has no message yet, but one is being written. */
+	| { readonly type: 'openConversation'; readonly id: string; readonly keepTab: boolean }
 	| { readonly type: 'deleteConversation'; readonly id: string }
 	| { readonly type: 'dictate'; readonly action: 'start' | 'stop' | 'cancel' }
 	| { readonly type: 'drop'; readonly uris: readonly string[] }
@@ -284,6 +312,9 @@ export type MessageFromPanel =
 	/** Works out the memory each model needs. */
 	| { readonly type: 'measureModels' }
 	| { readonly type: 'readContext' }
+	| { readonly type: 'measureStorage' }
+	/** Shows where the conversations are kept, in the explorer of the system. */
+	| { readonly type: 'showStorage' }
 	/** Replaces the conversation by a summary of it, for the model only. */
 	| { readonly type: 'compact' }
 	| { readonly type: 'modelOrder'; readonly order: ModelOrder }
