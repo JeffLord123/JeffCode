@@ -3,6 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import * as vscode from 'vscode';
 import { ActivityKind, IContextPart, IImage, IToolView, PermissionMode } from './protocol';
 import { Effort } from './thinking';
 
@@ -12,6 +13,11 @@ export interface IReadyModel {
 	readonly contextLength: number;
 	/** Set when JeffCode loaded the model, see `ModelLeases`. */
 	readonly lease: string | undefined;
+}
+
+/** Told to the model when the user keeps it away from the project, for it to say how to change that. */
+export function chatOnlyNote(): string {
+	return `The user chose "${vscode.l10n.t("Chat Only")}": you do not see the project that is open. If they ask about it, do not guess: say it first, and that they can choose "${vscode.l10n.t("Read Only")}" in the menu of the permissions, under the conversation, and ask again.`;
 }
 
 /** What a harness works with. */

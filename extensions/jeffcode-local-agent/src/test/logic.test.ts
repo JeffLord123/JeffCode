@@ -21,10 +21,12 @@ import { IMessage } from '../messages';
 import { MessageRecall } from '../messageRecall';
 import { AnswerBuilder } from '../messageStream';
 import { encodePng, findPreview, readPsd } from '../pictureFormats';
-import { needsApproval } from '../policy';
+import { isPossible, needsApproval } from '../policy';
+import { outlineFiles, readProjectIntro } from '../projectIntro';
 import { PermissionMode, ToolAction } from '../protocol';
 import { checkFit, chooseShare } from '../memoryFit';
 import { MemoryNeeds, parseEstimate } from '../memoryNeeds';
+import { modelParts, readTableSize } from '../modelFile';
 import { LoadSplitter, parseNvidia, parseProcesses, parseVmStat } from '../systemStats';
 import { pickEffort, sortEfforts, thinkingParameters } from '../thinking';
 import { htmlToText, isPrivateAddress, parseResults } from '../web';
@@ -67,6 +69,59 @@ suite('Local agent', () => {
 		} finally {
 			await fs.rm(root, { recursive: true, force: true });
 		}
+	});
+
+	test('only lets a mode use its own tools', () => {
+		const actions: ToolAction[] = ['read', 'list', 'search', 'edit', 'write', 'command', 'other', 'web'];
+		const modes: PermissionMode[] = ['ask', 'edits', 'read', 'chat'];
+		assert.deepStrictEqual(modes.map(mode => actions.filter(action => isPossible(action, mode)).join(' ')), [actions.join(' '), actions.join(' '), 'read list search web', 'web']);
+	});
+
+	test('tells the agent about the project: its notes, or its README, in the room there is', async () => {
+		const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'jeffcode-intro-'));
+		try {
+			const read = (contextLength: number) => readProjectIntro(folder, contextLength, async () => ['src/a.ts', 'src/ui/b.ts', 'README.md']);
+			await fs.writeFile(path.join(folder, 'README.md'), 'A game');
+			const withReadme = await read(65_536);
+			await fs.writeFile(path.join(folder, 'AGENTS.md'), 'Use tabs');
+			await fs.writeFile(path.join(folder, 'CLAUDE.md'), 'Use tabs');
+			const withNotes = await read(65_536);
+			await fs.writeFile(path.join(folder, 'CLAUDE.md'), 'x'.repeat(100_000));
+			const long = await read(8192);
+			const outline = 'src/ (2 files)\nsrc/ui/ (1 file)\nREADME.md';
+			assert.deepStrictEqual([withReadme, withNotes, long.length < 2700, long.endsWith('[Cut. Read CLAUDE.md for the rest.]'), outlineFiles(Array.from({ length: 200 }, (_, index) => `f${index}/a`)).split('\n').length], [
+				`Main folders and files:\n${outline}\n\nREADME.md, written for this project:\nA game`,
+				`Main folders and files:\n${outline}\n\nAGENTS.md, written for this project:\nUse tabs`, true, true, 81,
+			]);
+		} finally {
+			await fs.rm(folder, { recursive: true, force: true });
+		}
+	});
+
+	test('finds the table of a model that stays out of the graphics card', () => {
+		const int = (value: number) => {
+			const buffer = Buffer.alloc(4);
+			buffer.writeUInt32LE(value);
+			return buffer;
+		};
+		const long = (value: number) => {
+			const buffer = Buffer.alloc(8);
+			buffer.writeBigUInt64LE(BigInt(value));
+			return buffer;
+		};
+		const text = (value: string) => Buffer.concat([long(value.length), Buffer.from(value)]);
+		const tensor = (name: string, offset: number) => Buffer.concat([text(name), int(2), long(8), long(8), int(0), long(offset)]);
+		const create = (...tensors: Buffer[]) => Buffer.concat([
+			Buffer.from('GGUF'), int(3), long(tensors.length), long(2), text('words'), int(9), int(8), long(2), text('a'), text('b'), text('count'), int(4), int(7), ...tensors,
+		]);
+		const table = 'per_layer_token_embd.weight';
+		const last = create(tensor('a', 0), tensor(table, 96));
+		const start = Math.ceil(last.length / 32) * 32;
+		assert.throws(() => readTableSize(last.subarray(0, 60), 1000), RangeError);
+		assert.deepStrictEqual([
+			readTableSize(last, start + 496), readTableSize(create(tensor('b', 320), tensor(table, 64), tensor('a', 0)), 5000), readTableSize(create(tensor('a', 0)), 5000),
+			modelParts('x/m-00001-of-00002.gguf'), modelParts('x/m.gguf'),
+		], [400, 256, 0, ['x/m-00001-of-00002.gguf', 'x/m-00002-of-00002.gguf'], ['x/m.gguf']]);
 	});
 
 	test('makes room with the old results first, then with the old questions', () => {
@@ -363,14 +418,14 @@ suite('Local agent', () => {
 			if (args[1] === 'broken') {
 				throw new Error('No such model');
 			}
-			return 'Estimated GPU Memory: 2 GiB\nEstimated Total Memory: 2 GiB';
-		});
+			return 'Estimated GPU Memory: 3 GiB\nEstimated Total Memory: 3 GiB';
+		}, async () => 1024 ** 3);
 		const automatic = { model: 'a', contextLength: 8192, gpu: undefined };
 		const broken = { ...automatic, model: 'broken' };
 		const before = [needs.isAnswered(automatic), needs.isAnswered(broken)];
 		const found = await Promise.all([needs.find(automatic), needs.find(automatic), needs.find(broken)]);
 		assert.deepStrictEqual({ before, found, after: [needs.isAnswered(automatic), needs.isAnswered(broken)], changes, asked }, {
-			before: [false, false], found: [{ gpu: 2 * 1024 ** 3, total: 2 * 1024 ** 3 }, { gpu: 2 * 1024 ** 3, total: 2 * 1024 ** 3 }, undefined], after: [true, true], changes: 2,
+			before: [false, false], found: [{ gpu: 2 * 1024 ** 3, total: 3 * 1024 ** 3 }, { gpu: 2 * 1024 ** 3, total: 3 * 1024 ** 3 }, undefined], after: [true, true], changes: 2,
 			asked: ['a --estimate-only -c 8192 --gpu 1 -y', 'broken --estimate-only -c 8192 --gpu 1 -y'],
 		});
 	});

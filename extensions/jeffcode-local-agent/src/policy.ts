@@ -10,6 +10,11 @@ import { PermissionMode, ToolAction } from './protocol';
 /** Folders whose files can run commands or change what an agent may do: never changed without asking. */
 const guardedFolders = new Set(['.git', '.vscode', '.claude', '.husky', '.idea']);
 
+/** Whether a mode lets the agent use a tool at all, even after asking. */
+export function isPossible(action: ToolAction, mode: PermissionMode): boolean {
+	return action === 'web' || mode !== 'chat' && (mode !== 'read' || action === 'read' || action === 'list' || action === 'search');
+}
+
 /** The real place of a file that may not exist yet: links are followed, so that they cannot lead out of the project. */
 async function realPath(file: string): Promise<string> {
 	try {

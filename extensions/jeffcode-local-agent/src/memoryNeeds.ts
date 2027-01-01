@@ -5,9 +5,11 @@
 
 import * as vscode from 'vscode';
 import { runLms } from './lmStudio';
+import { readTableOutsideCard } from './modelFile';
 import { IMemoryNeed } from './protocol';
 
-const cacheKey = 'memoryNeeds';
+/** Those kept under the first name counted tables that never go on the graphics card. */
+const cacheKey = 'memoryNeeds.2';
 const gibibyte = 1024 ** 3;
 
 /** What to look for the need of: a model, with some settings. */
@@ -40,8 +42,10 @@ export class MemoryNeeds {
 	private _isAsking = false;
 	/** Those that wait for an answer, by question. */
 	private readonly _waiting = new Map<string, (() => void)[]>();
+	/** What each model keeps out of the graphics card. */
+	private readonly _tables = new Map<string, Promise<number>>();
 
-	constructor(private readonly _state: vscode.Memento, private readonly _onDidChange: () => void, private readonly _runLms = runLms) {
+	constructor(private readonly _state: vscode.Memento, private readonly _onDidChange: () => void, private readonly _runLms = runLms, private readonly _readTable = readTableOutsideCard) {
 		this._known = new Map(Object.entries(_state.get<Record<string, IMemoryNeed>>(cacheKey, {})));
 	}
 
@@ -99,6 +103,11 @@ export class MemoryNeeds {
 			let need: IMemoryNeed | undefined;
 			try {
 				need = parseEstimate(await this._runLms(['load', question.model, '--estimate-only', '-c', String(question.contextLength), '--gpu', String(question.gpu ?? 1), '-y'], 20_000));
+				if (need?.gpu) {
+					const table = this._tables.get(question.model) ?? this._readTable(question.model);
+					this._tables.set(question.model, table);
+					need = { gpu: Math.max(0, need.gpu - await table * (question.gpu ?? 1)), total: need.total };
+				}
 			} catch {
 				// Its size is used instead.
 			}

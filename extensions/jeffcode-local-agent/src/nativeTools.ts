@@ -10,7 +10,8 @@ import * as vscode from 'vscode';
 import { diffLines } from './lineDiff';
 import { IToolDefinition } from './messageStream';
 import { killTree } from './processes';
-import { IDiffLine, ToolAction } from './protocol';
+import { isPossible } from './policy';
+import { IDiffLine, PermissionMode, ToolAction } from './protocol';
 import { replaceOnce } from './textEdit';
 
 const maxOutput = 20_000;
@@ -24,7 +25,7 @@ function describe(name: string, description: string, properties: Record<string, 
 }
 
 /** Few and short on purpose: a small model reads them with every message. */
-export const nativeTools: readonly IToolDefinition[] = [
+const nativeTools: readonly IToolDefinition[] = [
 	describe('list_files', 'List the files of the project, without those git ignores.', {
 		pattern: { type: 'string', description: 'Optional glob, such as src/**/*.tsx' },
 	}, []),
@@ -49,6 +50,13 @@ export const nativeTools: readonly IToolDefinition[] = [
 		command: { type: 'string', description: 'The command to run' },
 	}, ['command']),
 ];
+
+const toolActions: { readonly [name: string]: ToolAction | undefined } = { list_files: 'list', search: 'search', read_file: 'read', edit_file: 'edit', write_file: 'write', run_command: 'command' };
+
+/** The tools that a mode lets the agent use. */
+export function toolsFor(mode: PermissionMode): readonly IToolDefinition[] {
+	return nativeTools.filter(({ name }) => isPossible(toolActions[name] ?? 'other', mode));
+}
 
 /** A tool the model asked for, ready to be shown, then used. */
 export interface IPreparedTool {

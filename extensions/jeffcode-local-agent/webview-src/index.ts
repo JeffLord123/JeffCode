@@ -32,6 +32,7 @@ const harnesses: readonly { readonly id: HarnessId; readonly label: string; read
 const modes: readonly { readonly id: PermissionMode; readonly label: string; readonly detail: string }[] = [
 	{ id: 'ask', label: strings.modeAsk, detail: strings.modeAskDetail },
 	{ id: 'edits', label: strings.modeEdits, detail: strings.modeEditsDetail },
+	{ id: 'read', label: strings.modeRead, detail: strings.modeReadDetail },
 	{ id: 'chat', label: strings.modeChat, detail: strings.modeChatDetail },
 ];
 
@@ -220,7 +221,7 @@ function renderState(): void {
 	mode.label.textContent = modes.find(item => item.id === state?.mode)?.label ?? '';
 
 	empty.hidden = !transcript.isEmpty;
-	empty.replaceChildren(h('h2', '', strings.emptyTitle), h('p', '', state.project ? format(strings.emptyProject, state.project) : strings.emptyNoProject),
+	empty.replaceChildren(h('h2', '', strings.emptyTitle), h('p', '', state.project ? format(state.mode === 'chat' ? strings.emptyChat : strings.emptyProject, state.project) : strings.emptyNoProject),
 		...(state.modelsError ? [h('p', 'error-text', state.modelsError)] : []));
 
 	transcript.setActivity(state.activity);

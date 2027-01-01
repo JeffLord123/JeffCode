@@ -8,11 +8,11 @@ import { randomUUID } from 'crypto';
 import * as path from 'path';
 import { createInterface } from 'readline';
 import * as vscode from 'vscode';
-import { IHarness, IReadyModel, ITurn, ITurnSink, IWorkspace } from './harness';
+import { chatOnlyNote, IHarness, IReadyModel, ITurn, ITurnSink, IWorkspace } from './harness';
 import { languageName, languageReminder } from './language';
 import { diffLines } from './lineDiff';
 import { IContentBlock } from './messages';
-import { needsApproval } from './policy';
+import { isPossible, needsApproval } from './policy';
 import { killTree } from './processes';
 import { ContextKind, IContextPart, IToolView, ToolAction } from './protocol';
 import { Effort } from './thinking';
@@ -306,11 +306,13 @@ export class ClaudeHarness implements IHarness {
 				}
 			};
 
+			// Claude Code tells the model a few things about the project by itself, from which it would guess the rest.
+			const note = turn.folder && turn.mode() === 'chat' ? `\n\n[${chatOnlyNote()}]` : '';
 			this._write(child, {
 				type: 'user', session_id: '', parent_tool_use_id: null, message: {
 					role: 'user', content: [
 						...turn.images.map(image => ({ type: 'image', source: { type: 'base64', media_type: image.mediaType, data: image.data } })),
-						{ type: 'text', text: isCommand ? turn.text : `${turn.text || 'Look at this picture.'}${turn.language ? `\n\n[${languageReminder(turn.language)}]` : ''}` },
+						{ type: 'text', text: isCommand ? turn.text : `${turn.text || 'Look at this picture.'}${note}${turn.language ? `\n\n[${languageReminder(turn.language)}]` : ''}` },
 					]
 				}
 			});
@@ -329,7 +331,7 @@ export class ClaudeHarness implements IHarness {
 		const view = shown.get(id) ?? describeTool(id, request.tool_name ?? '', request.input ?? {}, folder);
 		let allowed = false;
 		try {
-			if (view.action === 'web' && !turn.internet()) {
+			if (view.action === 'web' ? !turn.internet() : view.action !== 'other' && !isPossible(view.action, turn.mode())) {
 				throw new Error(); // It was turned off since Claude Code started.
 			}
 			// Whatever Claude Code asks for goes to the user, except the changes they already agreed to.
@@ -367,8 +369,12 @@ export class ClaudeHarness implements IHarness {
 	}
 
 	private _start(turn: ITurn, folder: string): ChildProcess {
-		const chat = turn.mode() === 'chat' || !turn.folder;
-		const allowedTools = [...(chat ? [] : tools), ...(turn.internet() ? [webTool] : [])].join(',');
+		const mode = turn.mode();
+		const allowedTools = [...(turn.folder ? tools.filter(name => isPossible(actions[name] ?? 'other', mode)) : []), ...(turn.internet() ? [webTool] : [])].join(',');
+		const instructions = [
+			...(turn.language ? [`Always write to the user in ${languageName(turn.language, 'en')}, even when the files are in another language.`] : []),
+			...(turn.folder && mode === 'read' ? ['The user only lets you read the project: you cannot change files nor run commands now. Look at the files before you answer about them, and never guess what they hold.'] : []),
+		].join('\n');
 		const startedWith = JSON.stringify([turn.model.id, turn.model.contextLength, folder, allowedTools]);
 		if (this._process && this._process.exitCode === null && this._startedWith === startedWith) {
 			return this._process;
@@ -382,7 +388,7 @@ export class ClaudeHarness implements IHarness {
 			// Whatever the project allows, changes are asked for: it is when they are kept to be undone.
 			// Pages are read from here: their address is not sent to Anthropic to be checked first.
 			'--settings', JSON.stringify({ permissions: { ask: ['Edit', 'Write', webTool] }, skipWebFetchPreflight: true }),
-			...(turn.language ? ['--append-system-prompt', `Always write to the user in ${languageName(turn.language, 'en')}, even when the files are in another language.`] : []),
+			...(instructions ? ['--append-system-prompt', instructions] : []),
 			...(this._session.id ? ['--resume', this._session.id] : []),
 			...(this._session.id && this._session.resumeAt ? ['--resume-session-at', this._session.resumeAt] : []),
 		], { cwd: folder, env: createEnvironment(turn.model, this._claude), windowsHide: true, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'ignore'] });

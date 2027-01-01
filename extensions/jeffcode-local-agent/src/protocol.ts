@@ -6,8 +6,8 @@
 /** What runs the agent: the one of JeffCode, or Claude Code. */
 export type HarnessId = 'jeffcode' | 'claude';
 
-/** `ask`: before any change. `edits`: files of the project are changed without asking. `chat`: no tools at all, only what is given with the message. */
-export type PermissionMode = 'ask' | 'edits' | 'chat';
+/** `ask`: before any change. `edits`: files of the project are changed without asking. `read`: the project is read, and nothing can be changed. `chat`: no tools at all, only what is given with the message. */
+export type PermissionMode = 'ask' | 'edits' | 'read' | 'chat';
 
 export interface IImage {
 	readonly mediaType: string;

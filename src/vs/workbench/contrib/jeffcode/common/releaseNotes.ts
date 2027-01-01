@@ -18,7 +18,9 @@ export const releaseNotes: readonly IReleaseNotes[] = [
 		release: '0.7.6',
 		changes: [
 			localize('jeffcode.notes.076.automatic', "**Much faster models in the Local Agent.** On the Graphics Card, \"Automatic\" now puts the whole model on the card when it has room with its context. Before, a part could stay beside it and slow everything down."),
-			localize('jeffcode.notes.076.memory', "**Graphics memory you can trust.** When you move the context slider, the settings no longer show a wrong, lower value while the memory is being measured."),
+			localize('jeffcode.notes.076.read', "**Read Only.** A new choice in the permissions of the Local Agent: it looks at your project to answer, without changing or running anything. In Chat Only, which does not see the project, it now tells you so."),
+			localize('jeffcode.notes.076.project', "**The JeffCode agent knows your project** from the start: your notes for agents or your README, the main folders and the last commits."),
+			localize('jeffcode.notes.076.memory', "**Graphics memory you can trust.** When you move the context slider, the settings no longer show a wrong, lower value while the memory is being measured. What a model keeps out of the card is no longer counted."),
 		],
 	},
 	{
