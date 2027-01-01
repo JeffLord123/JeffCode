@@ -280,7 +280,7 @@ function renderHint(): boolean {
 	const selected = state?.models?.find(item => item.key === state?.model);
 	const blind = images.length > 0 && !!selected && !selected.seesImages;
 	const scan = selected && !selected.seesImages ? documents.find(document => !document.text && document.pages.length) : undefined;
-	const memory = stats && selected && !selected.loaded && !state?.activity ? checkFit(selected.need, stats) : undefined;
+	const memory = stats && selected && !selected.loaded && !selected.isMeasuring && !state?.activity ? checkFit(selected.need, stats) : undefined;
 	const warning = refused.length ? format(strings.refused, refused.join(', ')) : blind ? strings.cannotSee : scan ? format(strings.pictureOnly, scan.name)
 		: state?.settings?.tooSmall ? strings.contextTooSmall
 		: memory && memory.fit !== 'fits' ? format(memory.fit === 'slow' ? strings.needsMemory : strings.needsTooMuch, Math.round(memory.needed / 1024 ** 3), Math.round(memory.free / 1024 ** 3))

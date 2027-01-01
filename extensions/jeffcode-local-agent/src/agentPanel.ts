@@ -23,6 +23,7 @@ import { NativeHarness } from './nativeHarness';
 import { CountersView, HarnessId, IImage, IMemoryNeed, IModelSettingsView, IPanelState, ISettingsChange, ISystemStats, MessageFromPanel, MessageToPanel, ModelOrder, PermissionMode } from './protocol';
 import { getStrings } from './strings';
 import { IAgentLoad, readVram, SystemStats } from './systemStats';
+import { chooseShare } from './memoryFit';
 import { MemoryNeeds, guessNeed } from './memoryNeeds';
 import { ModelSettings } from './modelSettings';
 
@@ -85,7 +86,7 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 
 	constructor(private readonly _context: vscode.ExtensionContext) {
 		const storage = _context.globalStorageUri.fsPath;
-		this.models = new ModelHolder(new ModelLeases(path.join(storage, 'leases')), readVram, (key, settings) => this._hasRoom(key, settings), () => this._postState());
+		this.models = new ModelHolder(new ModelLeases(path.join(storage, 'leases')), async () => (await readVram())?.used, (key, settings) => this._chooseShare(key, settings), (key, settings) => this._hasRoom(key, settings), () => this._postState());
 		this._settings = new ModelSettings(_context.globalState);
 		this._needs = new MemoryNeeds(_context.globalState, () => this._postState());
 		this._dictation = new Dictation(path.join(storage, 'dictation'));
@@ -176,6 +177,7 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 			models: this._installed?.map(installed => ({
 				key: installed.key, name: installed.name, size: installed.size, seesImages: installed.seesImages, usesTools: installed.usesTools, loaded: installed.loaded.length > 0,
 				need: this._getNeed(installed, this._settings.get(installed, harness)),
+				isMeasuring: installed.key === model && !!settings && !this._needs.isAnswered({ model, ...settings }),
 				description: [installed.parameters, installed.quantization, vscode.l10n.t("{0} GB", (installed.size / 1e9).toFixed(1))].filter(part => !!part).join(' · '),
 			})),
 			modelsError: this._modelsError,
@@ -202,6 +204,11 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 
 	private _getNeed(model: ILocalModel, settings: IModelSettingsView): IMemoryNeed {
 		return this._needs.get({ model: model.key, ...settings }) ?? guessNeed(model.size);
+	}
+
+	/** How much of a model goes on the graphics card when it is left automatic. */
+	private async _chooseShare(model: string, settings: IModelSettingsView): Promise<number | undefined> {
+		return chooseShare(await this._needs.find({ model, ...settings }), readVram);
 	}
 
 	/** Whether a model fits next to those in memory, on the graphics card and beside it. When it is not known, it is said not to. */

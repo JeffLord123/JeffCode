@@ -159,6 +159,8 @@ export interface IModelView {
 	readonly loaded: boolean;
 	/** The memory it needs with its context; a guess until LM Studio worked it out. */
 	readonly need: IMemoryNeed;
+	/** Whether LM Studio is working it out: the guess does not count the context, and is not to be shown. */
+	readonly isMeasuring: boolean;
 }
 
 export type ModelOrder = 'size' | 'name';

@@ -14,6 +14,7 @@ const gibibyte = 1024 ** 3;
 export interface IMemoryQuestion {
 	readonly model: string;
 	readonly contextLength: number;
+	/** Share on the graphics card; when it is automatic, what all of it needs there. */
 	readonly gpu: number | undefined;
 }
 
@@ -37,14 +38,32 @@ export class MemoryNeeds {
 	private readonly _known: Map<string, IMemoryNeed | null>;
 	private _queue: IMemoryQuestion[] = [];
 	private _isAsking = false;
+	/** Those that wait for an answer, by question. */
+	private readonly _waiting = new Map<string, (() => void)[]>();
 
-	constructor(private readonly _state: vscode.Memento, private readonly _onDidChange: () => void) {
+	constructor(private readonly _state: vscode.Memento, private readonly _onDidChange: () => void, private readonly _runLms = runLms) {
 		this._known = new Map(Object.entries(_state.get<Record<string, IMemoryNeed>>(cacheKey, {})));
 	}
 
 	/** What is known already. */
 	get(question: IMemoryQuestion): IMemoryNeed | undefined {
 		return this._known.get(this._toKey(question)) ?? undefined;
+	}
+
+	/** Whether LM Studio was asked already, even when it could not tell. */
+	isAnswered(question: IMemoryQuestion): boolean {
+		return this._known.has(this._toKey(question));
+	}
+
+	/** Waits for the answer, before the other questions; there is none when LM Studio cannot tell. */
+	async find(question: IMemoryQuestion): Promise<IMemoryNeed | undefined> {
+		if (!this.isAnswered(question)) {
+			const key = this._toKey(question);
+			const answered = new Promise<void>(resolve => this._waiting.set(key, [...this._waiting.get(key) ?? [], resolve]));
+			this.ask([question]);
+			await answered;
+		}
+		return this.get(question);
 	}
 
 	/** Finds out what is not known yet, the first questions first. */
@@ -58,24 +77,36 @@ export class MemoryNeeds {
 
 	dispose(): void {
 		this._queue = [];
+		for (const key of [...this._waiting.keys()]) {
+			this._answer(key);
+		}
 	}
 
-	private readonly _toKey = ({ model, contextLength, gpu }: IMemoryQuestion) => `${model}|${contextLength}|${gpu ?? ''}`;
+	private readonly _toKey = ({ model, contextLength, gpu }: IMemoryQuestion) => `${model}|${contextLength}|${gpu ?? 1}`;
+
+	private _answer(key: string): void {
+		const waiting = this._waiting.get(key);
+		this._waiting.delete(key);
+		waiting?.forEach(resolve => resolve());
+	}
 
 	private async _run(): Promise<void> {
 		this._isAsking = true;
 		for (let question = this._queue.shift(); question; question = this._queue.shift()) {
+			if (this.isAnswered(question)) {
+				continue; // It was asked again while LM Studio was answering.
+			}
 			let need: IMemoryNeed | undefined;
 			try {
-				need = parseEstimate(await runLms(['load', question.model, '--estimate-only', '-c', String(question.contextLength), ...(question.gpu === undefined ? [] : ['--gpu', String(question.gpu)]), '-y'], 20_000));
+				need = parseEstimate(await this._runLms(['load', question.model, '--estimate-only', '-c', String(question.contextLength), '--gpu', String(question.gpu ?? 1), '-y'], 20_000));
 			} catch {
 				// Its size is used instead.
 			}
 			// What failed is only asked again in the next session.
-			this._known.set(this._toKey(question), need ?? null);
-			if (need) {
-				this._onDidChange();
-			}
+			const key = this._toKey(question);
+			this._known.set(key, need ?? null);
+			this._answer(key);
+			this._onDidChange();
 		}
 		this._isAsking = false;
 		await this._state.update(cacheKey, Object.fromEntries([...this._known].filter(([, need]) => !!need)));

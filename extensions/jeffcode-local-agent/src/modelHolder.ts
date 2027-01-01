@@ -34,11 +34,13 @@ export class ModelHolder {
 
 	/**
 	 * @param _readVram the graphics memory in use, which tells what a model takes once it is loaded.
+	 * @param _chooseShare the share to put on the graphics card when the user leaves it automatic; LM Studio chooses when there is none.
 	 * @param _fits whether a model has room next to the ones in memory; if not, those that do nothing leave.
 	 */
 	constructor(
 		private readonly _leases: ModelLeases,
 		private readonly _readVram: () => Promise<number | undefined>,
+		private readonly _chooseShare: (key: string, settings: IModelSettingsView) => Promise<number | undefined>,
 		private readonly _fits: (key: string, settings: IModelSettingsView) => boolean,
 		private readonly _onDidChange: () => void,
 	) {
@@ -140,7 +142,7 @@ export class ModelHolder {
 		}
 		const current = (await listModels(signal))?.find(candidate => candidate.key === key) ?? model;
 		let before: number | undefined;
-		const ready = await this._load(current, contextLength, gpu, async () => {
+		const ready = await this._load(current, settings, async () => {
 			onLoad();
 			before = await this._readVram();
 		}, signal);
@@ -173,13 +175,15 @@ export class ModelHolder {
 	}
 
 	/** Uses the copy of the model that is already in memory when it can hold a whole session, or loads one. */
-	private async _load(model: ILocalModel, contextLength: number, gpu: number | undefined, onLoad: () => Promise<void>, signal: AbortSignal): Promise<IReadyModel> {
+	private async _load(model: ILocalModel, settings: IModelSettingsView, onLoad: () => Promise<void>, signal: AbortSignal): Promise<IReadyModel> {
+		const { contextLength, gpu } = settings;
 		const loaded = model.loaded.find(instance => instance.contextLength >= contextLength);
 		if (loaded) {
 			return { id: loaded.id, contextLength: loaded.contextLength, lease: await this._leases.join(loaded.id) };
 		}
 		await onLoad();
-		const loading = loadModel(model.key, contextLength, gpu).then(async (id): Promise<IReadyModel> => ({ id, contextLength, lease: await this._leases.acquire(id) }));
+		const share = gpu ?? await untilAborted(this._chooseShare(model.key, settings), signal);
+		const loading = loadModel(model.key, contextLength, share).then(async (id): Promise<IReadyModel> => ({ id, contextLength, lease: await this._leases.acquire(id) }));
 		return new Promise<IReadyModel>((resolve, reject) => {
 			const cancel = () => {
 				// LM Studio cannot be interrupted: frees the memory as soon as it is done.
@@ -206,7 +210,7 @@ function createSignal(): { readonly promise: Promise<void>; readonly resolve: ()
 }
 
 /** Stops waiting as soon as the user stops the agent. */
-function untilAborted(promise: Promise<void>, signal: AbortSignal): Promise<void> {
+function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
 	return new Promise((resolve, reject) => {
 		const cancel = () => reject(new Error('Cancelled'));
 		if (signal.aborted) {
@@ -214,9 +218,9 @@ function untilAborted(promise: Promise<void>, signal: AbortSignal): Promise<void
 			return;
 		}
 		signal.addEventListener('abort', cancel, { once: true });
-		promise.then(() => {
+		promise.then(value => {
 			signal.removeEventListener('abort', cancel);
-			resolve();
+			resolve(value);
 		}, reject);
 	});
 }

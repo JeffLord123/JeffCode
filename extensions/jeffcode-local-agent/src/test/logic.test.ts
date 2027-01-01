@@ -23,8 +23,8 @@ import { AnswerBuilder } from '../messageStream';
 import { encodePng, findPreview, readPsd } from '../pictureFormats';
 import { needsApproval } from '../policy';
 import { PermissionMode, ToolAction } from '../protocol';
-import { checkFit } from '../memoryFit';
-import { parseEstimate } from '../memoryNeeds';
+import { checkFit, chooseShare } from '../memoryFit';
+import { MemoryNeeds, parseEstimate } from '../memoryNeeds';
 import { LoadSplitter, parseNvidia, parseProcesses, parseVmStat } from '../systemStats';
 import { pickEffort, sortEfforts, thinkingParameters } from '../thinking';
 import { htmlToText, isPrivateAddress, parseResults } from '../web';
@@ -337,6 +337,42 @@ suite('Local agent', () => {
 			[22.15, 1024.5], undefined,
 			[{ fit: 'fits', needed: 24, free: 28 }, { fit: 'slow', needed: 24, free: 12 }, { fit: 'fits', needed: 24, free: 28 }], 'impossible', { fit: 'fits', needed: 40, free: 80 },
 		]);
+	});
+
+	test('puts a whole model on the graphics card only when it has room, once the memory is freed', async () => {
+		const choose = async (need: number | undefined, ...used: (number | undefined)[]) => {
+			let reads = 0;
+			const share = await chooseShare(need === undefined ? undefined : { gpu: need, total: need }, async () => {
+				const value = used[Math.min(reads++, used.length - 1)];
+				return value === undefined ? undefined : { used: value, total: 32 };
+			}, async () => { });
+			return { share, reads };
+		};
+		assert.deepStrictEqual([await choose(26, 3), await choose(26, 25, 25, 3), await choose(26, 20), await choose(34, 3), await choose(26, undefined), await choose(undefined, 3)], [
+			{ share: 1, reads: 1 }, { share: 1, reads: 3 }, { share: undefined, reads: 5 }, { share: undefined, reads: 1 }, { share: undefined, reads: 1 }, { share: undefined, reads: 0 },
+		]);
+	});
+
+	test('tells when the memory a model needs is not known yet, and when it cannot be', async () => {
+		const asked: string[] = [];
+		const saved = new Map<string, object>();
+		const state = { keys: () => [...saved.keys()], get: <T>(key: string, value?: T) => (saved.get(key) as T | undefined) ?? value, update: async (key: string, value: object) => { saved.set(key, value); } };
+		let changes = 0;
+		const needs = new MemoryNeeds(state as ConstructorParameters<typeof MemoryNeeds>[0], () => changes++, async args => {
+			asked.push(args.slice(1).join(' '));
+			if (args[1] === 'broken') {
+				throw new Error('No such model');
+			}
+			return 'Estimated GPU Memory: 2 GiB\nEstimated Total Memory: 2 GiB';
+		});
+		const automatic = { model: 'a', contextLength: 8192, gpu: undefined };
+		const broken = { ...automatic, model: 'broken' };
+		const before = [needs.isAnswered(automatic), needs.isAnswered(broken)];
+		const found = await Promise.all([needs.find(automatic), needs.find(automatic), needs.find(broken)]);
+		assert.deepStrictEqual({ before, found, after: [needs.isAnswered(automatic), needs.isAnswered(broken)], changes, asked }, {
+			before: [false, false], found: [{ gpu: 2 * 1024 ** 3, total: 2 * 1024 ** 3 }, { gpu: 2 * 1024 ** 3, total: 2 * 1024 ** 3 }, undefined], after: [true, true], changes: 2,
+			asked: ['a --estimate-only -c 8192 --gpu 1 -y', 'broken --estimate-only -c 8192 --gpu 1 -y'],
+		});
 	});
 
 	test('offers the efforts of a model, and asks for the one that was chosen', () => {

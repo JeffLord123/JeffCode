@@ -97,10 +97,11 @@ function readGraphics(): Promise<string | undefined> {
 	return run('nvidia-smi', ['--query-gpu=memory.used,memory.total,utilization.gpu,temperature.gpu', '--format=csv,noheader,nounits']);
 }
 
-/** The graphics memory in use, when it can be known. */
-export async function readVram(): Promise<number | undefined> {
+/** The graphics memory in use and all there is, when it can be known. */
+export async function readVram(): Promise<{ readonly used: number; readonly total: number } | undefined> {
 	const text = process.platform === 'darwin' ? undefined : await readGraphics();
-	return text && parseNvidia(text)?.vramUsed || undefined;
+	const stats = text ? parseNvidia(text) : undefined;
+	return stats && { used: stats.vramUsed, total: stats.vramTotal };
 }
 
 function run(file: string, args: readonly string[]): Promise<string | undefined> {

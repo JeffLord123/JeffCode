@@ -155,11 +155,14 @@ export class SettingsPanel {
 	/** What the model needs with these settings, next to what is free now. */
 	private _createFit(): HTMLElement {
 		const { _strings: strings, _stats: stats, _state: state } = this;
-		const need = state?.models?.find(({ key }) => key === state.model)?.need;
-		if (!stats || !need) {
+		const model = state?.models?.find(({ key }) => key === state.model);
+		if (!stats || !model) {
 			return h('p', 'fit');
 		}
-		const { fit, needed, free } = checkFit(need, stats);
+		if (model.isMeasuring) {
+			return h('p', 'fit', icon('dashboard'), h('span', '', strings.measuring));
+		}
+		const { fit, needed, free } = checkFit(model.need, stats);
 		const text = format({ fits: strings.fits, slow: strings.fitsPartly, impossible: strings.fitsNot }[fit], gigabytes(needed), gigabytes(free));
 		return h('p', `fit ${fit}`, icon(fit === 'fits' ? 'pass' : 'warning'), h('span', '', text));
 	}
@@ -202,6 +205,13 @@ export class SettingsPanel {
 			this._isSliding = false;
 			onChange(Number(slider.value));
 		});
+		// A slider that is let go where it was does not change: shows what was held back meanwhile.
+		slider.addEventListener('pointerup', () => setTimeout(() => {
+			if (this._isSliding) {
+				this._isSliding = false;
+				this._refresh();
+			}
+		}));
 		return h('div', 'slider', slider, text);
 	}
 
