@@ -6,6 +6,7 @@
 import type { ITabView } from '../src/protocol';
 import type { Strings } from '../src/strings';
 import { h, icon, iconButton } from './dom';
+import { TabDrag } from './tabDrag';
 
 /** The conversations that are open, at the top of the panel. */
 export class Tabs {
@@ -13,8 +14,26 @@ export class Tabs {
 	readonly element = h('div', 'tabs');
 	private _shown = '';
 	private _rendered = '';
+	private readonly _ids = new WeakMap<Element, string>();
+	private readonly _drag: TabDrag;
+	/** What came while a tab was in the hand. */
+	private _held: { readonly tabs: readonly ITabView[]; readonly shown: string } | undefined;
 
-	constructor(private readonly _strings: Strings, private readonly _onShow: (id: string, byMouse: boolean) => void, private readonly _onClose: (id: string) => void) {
+	constructor(
+		private readonly _strings: Strings, private readonly _onShow: (id: string, byMouse: boolean) => void, private readonly _onClose: (id: string) => void,
+		/** Moves a tab before another one, or to the end. */
+		private readonly _onMove: (id: string, before: string | undefined) => void,
+	) {
+		this._drag = new TabDrag(this.element, (tab, before) => {
+			this._held = undefined; // The new order comes with the latest state.
+			this._onMove(this._ids.get(tab)!, before && this._ids.get(before));
+		}, () => {
+			const held = this._held;
+			this._held = undefined;
+			if (held) {
+				this.update(held.tabs, held.shown);
+			}
+		});
 		this.element.setAttribute('role', 'tablist');
 		this.element.setAttribute('aria-label', _strings.conversations);
 		this.element.addEventListener('wheel', event => {
@@ -27,11 +46,16 @@ export class Tabs {
 	}
 
 	update(tabs: readonly ITabView[], shown: string): void {
+		if (this._drag.isMoving) {
+			this._held = { tabs, shown };
+			return;
+		}
 		const key = JSON.stringify([tabs, shown]);
 		if (key === this._rendered) {
 			return; // Keeps the animations going, and the tab under the mouse.
 		}
 		this._rendered = key;
+		this._drag.cancel(); // A press on a tab that is replaced leads nowhere.
 		const hadFocus = this.element.contains(document.activeElement);
 		const { scrollLeft } = this.element;
 		this.element.replaceChildren(...tabs.map(tab => this._createTab(tab, tab.id === shown)));
@@ -62,6 +86,8 @@ export class Tabs {
 		tab.setAttribute('role', 'tab');
 		tab.setAttribute('aria-selected', String(isShown));
 		tab.setAttribute('aria-label', tab.title.replace('\n', ', '));
+		this._ids.set(tab, id);
+		this._drag.add(tab);
 		tab.addEventListener('click', event => this._onShow(id, event.detail > 0));
 		tab.addEventListener('mousedown', event => {
 			if (event.button === 1) {
@@ -74,6 +100,15 @@ export class Tabs {
 			}
 		});
 		tab.addEventListener('keydown', event => {
+			if (event.ctrlKey && event.shiftKey && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
+				const before = event.key === 'ArrowLeft' ? tab.previousElementSibling : tab.nextElementSibling?.nextElementSibling;
+				if (event.key === 'ArrowLeft' ? before : tab.nextElementSibling) {
+					this._onMove(id, before ? this._ids.get(before) : undefined);
+				}
+				event.preventDefault();
+				event.stopPropagation();
+				return;
+			}
 			const next = event.key === 'ArrowRight' ? tab.nextElementSibling : event.key === 'ArrowLeft' ? tab.previousElementSibling : undefined;
 			if (next instanceof HTMLElement) {
 				next.focus();

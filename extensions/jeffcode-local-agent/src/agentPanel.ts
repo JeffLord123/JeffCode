@@ -23,6 +23,7 @@ import { NativeHarness } from './nativeHarness';
 import { CountersView, HarnessId, IImage, IMemoryNeed, IModelSettingsView, IPanelState, ISettingsChange, ISystemStats, MessageFromPanel, MessageToPanel, ModelOrder, PermissionMode } from './protocol';
 import { getStrings } from './strings';
 import { IAgentLoad, readVram, SystemStats } from './systemStats';
+import { moveBefore } from './tabOrder';
 import { chooseShare } from './memoryFit';
 import { MemoryNeeds, guessNeed } from './memoryNeeds';
 import { ModelSettings } from './modelSettings';
@@ -185,6 +186,7 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 			mode: conversation.mode,
 			project: this._folder?.name,
 			activity: conversation.activity,
+			queue: conversation.queue.view,
 			usage: conversation.usage,
 			holdsModel: this.models.isHolding,
 			settings, internet: this.internet,
@@ -298,6 +300,7 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 		const shown = this._shown;
 		switch (message.type) {
 			case 'ready':
+				this._conversations.forEach(({ queue }) => queue.stopEditing());
 				await this._show(this._shown);
 				await this._listModels(false);
 				break;
@@ -306,6 +309,9 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 				break;
 			case 'stop':
 				await shown.stop();
+				break;
+			case 'queue':
+				await this._conversations.find(({ id }) => id === message.conversation)?.changeQueue(message.id, message.action);
 				break;
 			case 'answer':
 				shown.answer(message.id, message.answer);
@@ -320,6 +326,10 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 				}
 				break;
 			}
+			case 'moveTab':
+				this._conversations = moveBefore(this._conversations, message.id, message.before);
+				this._postState();
+				break;
 			case 'closeTab':
 				await this._closeTab(message.id);
 				break;
@@ -534,9 +544,12 @@ export class AgentPanel implements vscode.WebviewViewProvider, vscode.Disposable
 
 	private async _closeTab(id: string): Promise<void> {
 		const conversation = this._conversations.find(candidate => candidate.id === id);
-		if (conversation?.isRunning) {
-			const confirm = vscode.l10n.t("Stop and Close");
-			const choice = await vscode.window.showWarningMessage(vscode.l10n.t("The agent is still working in this conversation. Stop it?"), { modal: true, detail: vscode.l10n.t("The conversation stays in the history.") }, confirm);
+		if (conversation && (conversation.isRunning || !conversation.queue.isEmpty)) {
+			const { isRunning, queue } = conversation;
+			const confirm = isRunning ? vscode.l10n.t("Stop and Close") : vscode.l10n.t("Close");
+			const question = isRunning ? vscode.l10n.t("The agent is still working in this conversation. Stop it?") : vscode.l10n.t("Close this conversation?");
+			const detail = [vscode.l10n.t("The conversation stays in the history."), ...(queue.isEmpty ? [] : [vscode.l10n.t("Messages that were not sent yet will be lost: {0}.", queue.length)])].join(' ');
+			const choice = await vscode.window.showWarningMessage(question, { modal: true, detail }, confirm);
 			if (choice !== confirm) {
 				return;
 			}

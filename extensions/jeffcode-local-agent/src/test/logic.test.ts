@@ -18,6 +18,7 @@ import { diffLines } from '../lineDiff';
 import { askPatiently, isLoadingRefusal, LoadingRefusal } from '../loadingRefusal';
 import { findMentions, rankFiles, splitMentions } from '../mentions';
 import { IMessage } from '../messages';
+import { MessageQueue } from '../messageQueue';
 import { MessageRecall } from '../messageRecall';
 import { AnswerBuilder } from '../messageStream';
 import { encodePng, findPreview, readPsd } from '../pictureFormats';
@@ -31,6 +32,7 @@ import { LoadSplitter, parseNvidia, parseProcesses, parseVmStat } from '../syste
 import { pickEffort, sortEfforts, thinkingParameters } from '../thinking';
 import { htmlToText, isPrivateAddress, parseResults } from '../web';
 import { replaceOnce } from '../textEdit';
+import { moveBefore } from '../tabOrder';
 import { cleanTitle } from '../titles';
 
 suite('Local agent', () => {
@@ -359,6 +361,35 @@ suite('Local agent', () => {
 		]);
 		const preview = findPreview(Buffer.concat([Buffer.from('raw'), jpeg(16, 1), Buffer.from([0xFF, 0xD8, 0xFF, 0]), jpeg(200, 2), jpeg(250, 3, 0xC3)]));
 		assert.deepStrictEqual([preview && Buffer.compare(preview, jpeg(200, 2)), findPreview(Buffer.from('nothing'))], [0, undefined]);
+	});
+
+	test('sends the messages that wait in order, but not while the user holds or changes them', () => {
+		let count = 0;
+		const queue = new MessageQueue(() => String(++count));
+		const draft = (text: string) => ({ text, images: [], documents: [] });
+		const next = () => queue.next()?.text;
+		['a', 'b', 'c', 'd'].forEach(text => queue.add(draft(text)));
+		queue.startEdit('1');
+		const edited = next();
+		queue.endEdit('1', 'A');
+		queue.isHeld = true;
+		const held = next();
+		queue.isHeld = false;
+		const first = next();
+		const now = queue.take('3')?.text;
+		queue.startEdit('2');
+		queue.take('2');
+		const afterDelete = next();
+		queue.add(draft('e'));
+		queue.endEdit('5', '');
+		assert.deepStrictEqual({ edited, held, first, now, afterDelete, again: queue.take('3'), left: queue.view }, {
+			edited: undefined, held: undefined, first: 'A', now: 'c', afterDelete: 'd', again: undefined, left: { isHeld: false, messages: [] },
+		});
+	});
+
+	test('moves a tab before another one, or to the end', () => {
+		const move = (id: string, before: string | undefined) => moveBefore(['a', 'b', 'c'].map(name => ({ id: name })), id, before).map(tab => tab.id).join('');
+		assert.deepStrictEqual([move('c', 'a'), move('a', 'c'), move('a', undefined), move('b', 'closed'), move('b', 'b'), move('closed', 'a')], ['cab', 'bac', 'bca', 'acb', 'abc', 'abc']);
 	});
 
 	test('keeps only the name of a conversation', () => {

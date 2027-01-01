@@ -15,6 +15,13 @@ export interface IReleaseNotes {
 /** The latest first. Each release needs an entry here: without it, nothing is shown after the update. */
 export const releaseNotes: readonly IReleaseNotes[] = [
 	{
+		release: '0.7.7',
+		changes: [
+			localize('jeffcode.notes.077.queue', "**Write while the agent works.** Your messages wait above the text field of the Local Agent and leave one after the other. Change them, delete them, or send one now."),
+			localize('jeffcode.notes.077.tabs', "**Move the tabs.** Drag a conversation at the top of the panel to put it where you want."),
+		],
+	},
+	{
 		release: '0.7.6',
 		changes: [
 			localize('jeffcode.notes.076.automatic', "**Much faster models in the Local Agent.** On the Graphics Card, \"Automatic\" now puts the whole model on the card when it has room with its context. Before, a part could stay beside it and slow everything down."),

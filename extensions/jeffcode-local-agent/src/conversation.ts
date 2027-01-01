@@ -12,8 +12,9 @@ import { IHarness, IReadyModel, ITurnSink, IWorkspace } from './harness';
 import { autoLanguage, detectLanguage } from './language';
 import { ILocalModel } from './lmStudio';
 import { findMentions } from './mentions';
+import { MessageQueue } from './messageQueue';
 import { ModelHolder } from './modelHolder';
-import { ActivityKind, ApprovalAnswer, HarnessId, IActivity, IDraft, IModelSettingsView, ITabView, IUsage, IUserItem, MessageToPanel, PermissionMode, TranscriptItem } from './protocol';
+import { ActivityKind, ApprovalAnswer, HarnessId, IActivity, IDraft, IModelSettingsView, ITabView, IUsage, IUserItem, MessageToPanel, PermissionMode, QueueAction, TranscriptItem } from './protocol';
 import { createTitle } from './titles';
 
 const maxRecap = 20_000;
@@ -76,6 +77,7 @@ export class Conversation {
 	private _turn: { readonly abort: AbortController; readonly done: Promise<void> } | undefined;
 	private _activity: IActivity | undefined;
 	private _usage: IUsage | undefined;
+	private readonly _queue = new MessageQueue(randomUUID);
 	private readonly _questions = new Map<string, (answer: ApprovalAnswer) => void>();
 	/** Whether the agent finished while another conversation was on the screen. */
 	private _isUnseen = false;
@@ -112,12 +114,17 @@ export class Conversation {
 		return this._activity;
 	}
 
+	/** What the user wrote while the agent was working. */
+	get queue(): MessageQueue {
+		return this._queue;
+	}
+
 	get usage(): IUsage | undefined {
 		return this._usage;
 	}
 
 	get isEmpty(): boolean {
-		return this._isLoaded && !this._items.length && !this._turn;
+		return this._isLoaded && !this._items.length && !this._turn && this._queue.isEmpty;
 	}
 
 	get isRunning(): boolean {
@@ -230,10 +237,57 @@ export class Conversation {
 		this._host.post(this, { type: 'context', context: { contextLength, parts: await this._harness?.describeContext(contextLength) ?? [], canCompact: !this._turn && this._items.some(item => item.kind === 'text') } });
 	}
 
+	/** Sends a message, or keeps it for when the agent is done. */
 	async send(draft: IDraft): Promise<void> {
-		if (this._turn) {
+		if (this._turn || !this._queue.isHeld && !this._queue.isEmpty) {
+			this._queue.add(draft);
+			this._host.didChange();
 			return;
 		}
+		await this._send(draft);
+	}
+
+	async changeQueue(id: string, action: QueueAction): Promise<void> {
+		switch (action.kind) {
+			case 'edit':
+				this._queue.startEdit(id);
+				return;
+			case 'save':
+			case 'cancel':
+				this._queue.endEdit(id, action.kind === 'save' ? action.text : undefined);
+				this._host.didChange();
+				this._sendNext();
+				return;
+			case 'delete':
+				this._queue.take(id);
+				this._host.didChange();
+				this._sendNext(); // It may have been the one that held the others.
+				return;
+			case 'send': {
+				const draft = this._queue.take(id);
+				if (!draft) {
+					return; // It just left by itself.
+				}
+				this._host.didChange();
+				await this.stop();
+				if (this._turn) {
+					this._queue.addFirst(draft); // Another message was faster.
+					this._host.didChange();
+				} else {
+					await this._send(draft);
+				}
+			}
+		}
+	}
+
+	private _sendNext(): void {
+		const draft = this._turn ? undefined : this._queue.next();
+		if (draft) {
+			this._send(draft).catch(error => this.notice(toMessage(error), true));
+		}
+	}
+
+	private async _send(draft: IDraft): Promise<void> {
 		const { text, images, documents } = draft;
 		const id = randomUUID();
 		const since = Date.now();
@@ -271,6 +325,7 @@ export class Conversation {
 				naming = this._name(ready.id, language, model.efforts.length > 0);
 			}
 		} catch (error) {
+			this._queue.isHeld = true;
 			if (!abort.signal.aborted) {
 				this.notice(toMessage(error), true);
 			}
@@ -278,6 +333,7 @@ export class Conversation {
 				this._giveBack(draft);
 			}
 		} finally {
+			this._queue.isHeld ||= abort.signal.aborted;
 			if (abort.signal.aborted && started) {
 				this.notice(vscode.l10n.t("Stopped."), false);
 			}
@@ -287,6 +343,7 @@ export class Conversation {
 			}
 			await this._finish(ready, started, naming);
 			finish();
+			this._sendNext();
 		}
 	}
 
@@ -317,8 +374,10 @@ export class Conversation {
 				this.notice(toMessage(error), true);
 			}
 		} finally {
+			this._queue.isHeld ||= abort.signal.aborted;
 			await this._finish(ready, true);
 			finish();
+			this._sendNext();
 			await this.postContext();
 		}
 	}
@@ -427,6 +486,7 @@ export class Conversation {
 		let finish = () => { };
 		this._turn = { abort, done: new Promise<void>(resolve => finish = resolve) };
 		this._naming?.abort();
+		this._queue.isHeld = false;
 		this._setActivity(activity);
 		return { abort, finish: () => finish() };
 	}

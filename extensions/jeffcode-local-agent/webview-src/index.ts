@@ -7,6 +7,7 @@ import { checkFit } from '../src/memoryFit';
 import { MessageRecall } from '../src/messageRecall';
 import type { DictationState, HarnessId, IDocument, IDraft, IDroppedFile, IImage, IModelView, IPanelState, ISystemStats, MessageFromPanel, MessageToPanel, ModelOrder, PermissionMode } from '../src/protocol';
 import type { Strings } from '../src/strings';
+import { moveBefore } from '../src/tabOrder';
 import { ContextMeter } from './contextMeter';
 import { Counters } from './counters';
 import { format, gigabytes, h, icon, iconButton } from './dom';
@@ -14,6 +15,7 @@ import { readFile } from './files';
 import { MentionList, writeMention } from './mentionList';
 import { MentionMarks } from './mentionMarks';
 import { closeMenu, toggleMenu } from './menu';
+import { QueueList } from './queueList';
 import { effortLabel, SettingsPanel } from './settingsPanel';
 import { Speed } from './speed';
 import { Tabs } from './tabs';
@@ -70,7 +72,13 @@ const tabs = new Tabs(strings, (id, byMouse) => {
 	if (byMouse) {
 		input.focus();
 	}
-}, id => post({ type: 'closeTab', id }));
+}, id => post({ type: 'closeTab', id }), (id, before) => {
+	post({ type: 'moveTab', id, before });
+	if (state) {
+		state = { ...state, tabs: moveBefore(state.tabs, id, before) };
+		tabs.update(state.tabs, state.conversation);
+	}
+});
 const model = dropdown('model', button => openModels(button));
 function openModels(button: HTMLButtonElement): void {
 	if (!state?.models?.length) {
@@ -184,8 +192,11 @@ const dictateButton = iconButton('mic', strings.dictate, () => {
 		post({ type: 'dictate', action: 'stop' });
 	}
 });
-const sendButton = iconButton('arrow-up', strings.send, () => state?.activity ? post({ type: 'stop' }) : send());
+const sendButton = iconButton('arrow-up', strings.send, () => send());
 sendButton.classList.add('send');
+const stopButton = iconButton('debug-stop', strings.stop, () => post({ type: 'stop' }));
+stopButton.classList.add('send', 'stop');
+const queue = new QueueList(strings, (id, action) => post({ type: 'queue', conversation, id, action }), () => input.focus());
 const mentions = new MentionList(input, strings.mentions, query => post({ type: 'findFiles', query }), path => {
 	reading++; // Until the extension answers.
 	refused = [];
@@ -193,12 +204,12 @@ const mentions = new MentionList(input, strings.mentions, query => post({ type: 
 }, () => renderComposer());
 const marks = new MentionMarks(input, paths => post({ type: 'checkMentions', paths }));
 const composer = h('div', 'composer', mentions.element, attachments, marks.element,
-	h('div', 'composer-bar', attachButton, harness.button, mode.button, h('span', 'spacer'), dictateButton, sendButton));
+	h('div', 'composer-bar', attachButton, harness.button, mode.button, h('span', 'spacer'), dictateButton, stopButton, sendButton));
 
 document.getElementById('app')!.append(
 	h('header', '', h('div', 'top', tabs.element, newButton), h('div', 'top', model.button, freeButton, historyButton, settings.button), counters.element),
 	h('main', '', empty, transcript.element),
-	h('footer', '', h('div', 'status', h('div', 'chips', language.button, effort.button, internet.button), h('div', 'usage', speed.element, contextMeter.element)), activityText, hint, composer, filePicker),
+	h('footer', '', h('div', 'status', h('div', 'chips', language.button, effort.button, internet.button), h('div', 'usage', speed.element, contextMeter.element)), activityText, queue.element, hint, composer, filePicker),
 	h('div', 'drop', icon('file-media'), strings.dropHere));
 
 function renderState(): void {
@@ -242,10 +253,10 @@ function renderState(): void {
 	settings.update(state);
 	counters.setView(state.counters);
 
-	const label = busy ? strings.stop : strings.send;
+	queue.update(state.queue);
+	const label = busy ? strings.queueAdd : strings.send;
 	sendButton.title = label;
 	sendButton.setAttribute('aria-label', label);
-	sendButton.replaceChildren(icon(busy ? 'debug-stop' : 'arrow-up'));
 	renderComposer();
 }
 
@@ -261,7 +272,12 @@ function renderComposer(): void {
 		...documents.map(document => removable(h('span', 'chip', icon(document.pages.length ? 'file-pdf' : 'file'), h('span', '', document.name)), () => documents = documents.filter(other => other !== document))));
 	const blind = renderHint();
 
-	sendButton.disabled = !state?.activity && (blind || reading > 0 || !input.value.trim() && !images.length && !documents.length);
+	// While the agent works, the button to stop it takes the place of the other one until there is something to send.
+	const isBusy = !!state?.activity;
+	stopButton.hidden = !isBusy;
+	sendButton.hidden = isBusy && !hasDraft();
+	stopButton.classList.toggle('quiet', !sendButton.hidden);
+	sendButton.disabled = blind || reading > 0 || !hasDraft();
 
 	const label = dictation === 'recording' ? strings.stopDictation : strings.dictate;
 	dictateButton.title = label;
@@ -296,7 +312,7 @@ function renderHint(): boolean {
 }
 
 function send(): void {
-	if (sendButton.disabled || state?.activity) {
+	if (sendButton.disabled) {
 		return;
 	}
 	post({ type: 'send', draft: { text: input.value.trim(), images, documents } });
@@ -319,6 +335,7 @@ function change(id: string): number | undefined {
 		return undefined;
 	}
 	closeMenu();
+	queue.leave();
 	others.set(conversation, { draft: { text: input.value, images, documents }, position: transcript.position });
 	conversation = id;
 	const { draft, position } = others.get(id) ?? {};

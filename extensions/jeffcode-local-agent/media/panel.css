@@ -37,6 +37,11 @@ header { flex: none; padding: 6px 8px 8px; border-bottom: 1px solid var(--vscode
 .tab.claude .tab-mark { color: #d97757; }
 .tab-mark.codicon-circle-filled { font-size: 8px; }
 .tab.waiting .tab-mark { color: var(--vscode-editorWarning-foreground); }
+/* The tab in the hand floats over the others, which slide to make room. */
+.tabs.dragging .tab { cursor: grabbing; transition: transform 140ms ease-out; }
+.tabs.dragging .tab.dragged { z-index: 1; transition: none; box-shadow: 0 2px 8px var(--vscode-widget-shadow, rgb(0 0 0 / 30%)); }
+.tabs.dragging .tab:not(.dragged) .icon-button { opacity: 0; }
+@media (prefers-reduced-motion: reduce) { .tabs.dragging .tab { transition: none; } }
 /* Over the end of the name, which keeps its room until the mouse comes. */
 .tab .icon-button { position: absolute; right: 4px; width: 20px; height: 20px; opacity: 0; background: var(--tab); box-shadow: -8px 0 8px var(--tab); }
 .tab .icon-button .codicon { font-size: 14px; }
@@ -212,6 +217,19 @@ footer { flex: none; padding: 0 10px 10px; }
 .spacer { flex: 1; }
 .send { border-radius: 50%; margin-left: 4px; background: var(--accent); color: var(--accent-text); }
 .send:hover:enabled { background: var(--accent-hover); }
+.stop.quiet { background: var(--quiet-track); color: var(--vscode-foreground); }
+.stop.quiet:hover:enabled { background: var(--quiet); }
+.queue { margin: 0 0 8px; padding: 6px 4px 4px 10px; border-radius: 10px; background: var(--quiet-track); font-size: 12px; }
+.queue-title { display: block; padding: 0 6px 2px 0; font-size: 11px; color: var(--vscode-descriptionForeground); }
+.queue.held .queue-title { color: var(--vscode-editorWarning-foreground); }
+.queue-rows { max-height: 30vh; overflow-y: auto; scrollbar-width: thin; }
+.queue-row { display: flex; align-items: center; gap: 2px; min-height: 28px; }
+.queue-row .icon-button { width: 24px; height: 24px; }
+.queue-row .icon-button .codicon { font-size: 14px; }
+.queue-text { flex: 1; min-width: 0; padding: 4px 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; cursor: text; }
+.queue-files { flex: none; display: inline-flex; align-items: center; gap: 3px; padding: 0 4px; font-size: 11px; color: var(--vscode-descriptionForeground); }
+.queue-files .codicon { font-size: 13px; }
+.queue-editor { flex: 1; min-width: 0; max-height: 120px; box-sizing: border-box; margin: 2px 2px 2px 0; padding: 4px 6px; resize: none; border: 1px solid var(--accent-focus); border-radius: 6px; outline: none; background: var(--vscode-input-background); color: var(--vscode-input-foreground); font: inherit; line-height: 1.4; }
 .icon-button[aria-pressed="true"] { color: var(--vscode-button-foreground); background: var(--vscode-charts-red); animation: pulse 1.6s ease-in-out infinite; }
 .attachments { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 2px 8px; }
 .attachment { position: relative; }

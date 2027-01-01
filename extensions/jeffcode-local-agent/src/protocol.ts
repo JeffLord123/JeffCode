@@ -188,6 +188,25 @@ export interface IStorageUse {
 	readonly bytes: number;
 }
 
+/** A message that waits for the agent to be done. */
+export interface IQueuedView {
+	readonly id: string;
+	readonly text: string;
+	/** The names of what is attached to it; empty for a picture without a name. */
+	readonly files: readonly string[];
+}
+
+export interface IQueueView {
+	readonly messages: readonly IQueuedView[];
+	/** Whether they wait for the user, because the agent was stopped or failed. */
+	readonly isHeld: boolean;
+}
+
+/** What the user does with a message that waits. It does not leave between `edit` and `save` or `cancel`. */
+export type QueueAction =
+	| { readonly kind: 'edit' | 'cancel' | 'delete' | 'send' }
+	| { readonly kind: 'save'; readonly text: string };
+
 export interface IPanelState {
 	/** The conversations that are open. */
 	readonly tabs: readonly ITabView[];
@@ -209,6 +228,7 @@ export interface IPanelState {
 	/** Name of the project the agent works in. */
 	readonly project: string | undefined;
 	readonly activity: IActivity | undefined;
+	readonly queue: IQueueView;
 	readonly usage: IUsage | undefined;
 	/** Whether JeffCode holds models in memory; those of agents at work are `busy` and cannot be freed. */
 	readonly holdsModel: 'no' | 'idle' | 'busy';
@@ -287,11 +307,14 @@ export type MessageFromPanel =
 	| { readonly type: 'ready' }
 	| { readonly type: 'send'; readonly draft: IDraft }
 	| { readonly type: 'stop' }
+	| { readonly type: 'queue'; readonly conversation: string; readonly id: string; readonly action: QueueAction }
 	| { readonly type: 'readPrevious' }
 	| { readonly type: 'answer'; readonly id: string; readonly answer: ApprovalAnswer }
 	| { readonly type: 'new' }
 	| { readonly type: 'showTab'; readonly id: string }
 	| { readonly type: 'closeTab'; readonly id: string }
+	/** Without `before`, to the end. */
+	| { readonly type: 'moveTab'; readonly id: string; readonly before: string | undefined }
 	| { readonly type: 'model'; readonly key: string }
 	| { readonly type: 'harness'; readonly harness: HarnessId }
 	| { readonly type: 'mode'; readonly mode: PermissionMode }
